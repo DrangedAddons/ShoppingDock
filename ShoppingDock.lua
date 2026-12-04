@@ -5,7 +5,7 @@
 -- A panel docked to the auction house's right edge that works through an Auctionator shopping
 -- list one item at a time. For the current item it searches the AH, shows what buying the rest
 -- costs now against what the list expected, and Buy buys it: a commodity in one purchase for
--- the whole amount, an auction one stack at a time. Then the next item.
+-- the whole amount, separate auctions (items that don't stack) one at a time. Then the next item.
 --
 -- Lists live in Auctionator's saved lists. The dock reads them and changes one only when asked to
 -- here: New makes a list, the Add item box puts an item on it, a right-click on a plan row takes
@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 19
+local MINOR = 20
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -559,23 +559,30 @@ local function CommodityCover(id, need)
   return total, need - left
 end
 
--- The same for separate auctions, whole stacks cheapest each first: total, how many it covers.
-local function ItemCover(itemKey, need)
-  local stacks = {}
+-- Separate auctions (items that don't stack). The game groups identical ones into one row:
+-- `quantity` of them at buyoutAmount EACH, and a purchase buys one of them. The rows that can be
+-- bought out, cheapest first, never your own: { auctionID, buyout (each), up (how many) }.
+local function ItemRows(itemKey)
+  local rows = {}
   for i = 1, (AH.GetNumItemSearchResults(itemKey) or 0) do
     local r = AH.GetItemSearchResultInfo(itemKey, i)
     if r and r.buyoutAmount and r.buyoutAmount > 0 and not r.containsOwnerItem then
-      local qty = math.max(1, r.quantity or 1)
-      stacks[#stacks + 1] = { buyout = r.buyoutAmount, qty = qty, per = r.buyoutAmount / qty }
+      rows[#rows + 1] = { auctionID = r.auctionID, buyout = r.buyoutAmount, up = math.max(1, r.quantity or 1) }
     end
   end
-  table.sort(stacks, function(a, b) return a.per < b.per end)
-  local total, got = 0, 0
-  for _, s in ipairs(stacks) do
-    if got >= need then break end
-    total, got = total + s.buyout, got + s.qty
+  table.sort(rows, function(a, b) return a.buyout < b.buyout end)
+  return rows
+end
+
+-- What buying `need` of them costs now: total copper, and how many of `need` the AH has.
+local function ItemCover(itemKey, need)
+  local total, left = 0, need
+  for _, s in ipairs(ItemRows(itemKey)) do
+    local take = math.min(s.up, left)
+    if take > 0 then total, left = total + take * s.buyout, left - take end
+    if left <= 0 then break end
   end
-  return total, math.min(got, need)
+  return total, need - left
 end
 
 -- Commodity listings at or under `limit` each (never your own), cheapest first. With `room`
@@ -610,33 +617,22 @@ local function CommodityUnder(id, limit, room)
   return total, count, more, capped
 end
 
--- The same for separate auctions, each stack priced per unit: total, how many, the cheapest each
--- of them (the one to buy next), and whether the spend target left some out. A stack is bought
--- whole, so one that doesn't fit what's left of the target is passed over for a smaller one.
+-- The same for separate auctions: total, how many, the cheapest of them (the one to buy next),
+-- and whether the spend target cut the count short.
 local function ItemUnder(itemKey, limit, room)
-  local stacks = {}
-  for i = 1, (AH.GetNumItemSearchResults(itemKey) or 0) do
-    local r = AH.GetItemSearchResultInfo(itemKey, i)
-    if r and r.buyoutAmount and r.buyoutAmount > 0 and not r.containsOwnerItem then
-      local qty = math.max(1, r.quantity or 1)
-      local per = r.buyoutAmount / qty
-      if per <= limit then
-        stacks[#stacks + 1] = { auctionID = r.auctionID, buyout = r.buyoutAmount, qty = qty, per = per }
-      end
-    end
-  end
-  table.sort(stacks, function(a, b)
-    if a.per ~= b.per then return a.per < b.per end
-    return a.buyout < b.buyout
-  end)
   local total, count, best, capped = 0, 0, nil, false
-  for _, s in ipairs(stacks) do
-    if room and total + s.buyout > room then
-      capped = true
-    else
-      total, count = total + s.buyout, count + s.qty
+  for _, s in ipairs(ItemRows(itemKey)) do
+    if s.buyout > limit then break end
+    local take = s.up
+    if room then
+      local can = math.max(0, math.floor((room - total) / s.buyout))
+      if can < take then take, capped = can, true end
+    end
+    if take > 0 then
+      total, count = total + take * s.buyout, count + take
       best = best or s
     end
+    if capped then break end
   end
   return total, count, best, capped
 end
@@ -726,53 +722,30 @@ local function OnCommodity(id)
   Refresh()
 end
 
--- Separate auctions. Buying one buys its whole stack, so: the cheapest each among stacks that
--- don't overshoot what's left. A bigger stack is taken when none fits, or when the whole of it
--- costs no more than the amount would at that price. Never your own.
+-- Separate auctions: the cheapest one, one a click (see ItemRows). Bought by price: the cheapest
+-- at or under the limit, until none is left or the spend target is used up.
 local function OnItem(itemKey)
   local x = Current()
   if not (x and type(itemKey) == "table" and state.id == itemKey.itemID and state.phase == "search") then return end
   local limit = Limit(x)
+  local total, count, best, capped
   if limit then
-    -- bought by price: the cheapest each under the limit, one auction a click, until none is left
-    local total, count, best, capped = ItemUnder(itemKey, limit, Room(x))
+    total, count, best, capped = ItemUnder(itemKey, limit, Room(x))
     FollowLimit(x, count)
     if count == 0 and x.rec.bought > 0 then
       LimitDone(x, limit, capped, "item")
       return
     end
-    NoteNow(x, total, count)
-    if not best then
-      state = { phase = "none", id = itemKey.itemID, key = x.key, kind = "item", limit = limit, capped = capped }
-    else
-      state = { phase = "ready", id = itemKey.itemID, key = x.key, kind = "item", auction = best, quote = best.buyout,
-        need = best.qty, limit = limit, under = count, capped = capped }
-    end
-    Refresh()
-    return
+  else
+    total, count = ItemCover(itemKey, Remaining(x))
+    best = ItemRows(itemKey)[1]
   end
-  local need = Remaining(x)
-  NoteNow(x, ItemCover(itemKey, need))
-  local fit, over
-  for i = 1, (AH.GetNumItemSearchResults(itemKey) or 0) do
-    local r = AH.GetItemSearchResultInfo(itemKey, i)
-    if r and r.buyoutAmount and r.buyoutAmount > 0 and not r.containsOwnerItem then
-      local qty = math.max(1, r.quantity or 1)
-      local a = { auctionID = r.auctionID, buyout = r.buyoutAmount, qty = qty, per = r.buyoutAmount / qty }
-      if qty <= need then
-        if not fit or a.per < fit.per then fit = a end
-      elseif not over or a.buyout < over.buyout then
-        over = a
-      end
-    end
-  end
-  local cheaper = fit and over and over.buyout <= fit.per * need
-  local best = (cheaper and over) or fit or over
+  NoteNow(x, total, count)
   if not best then
-    state = { phase = "none", id = itemKey.itemID, key = x.key, kind = "item" }
+    state = { phase = "none", id = itemKey.itemID, key = x.key, kind = "item", limit = limit, capped = capped }
   else
     state = { phase = "ready", id = itemKey.itemID, key = x.key, kind = "item", auction = best, quote = best.buyout,
-      need = best.qty, cheaper = cheaper or nil }
+      need = 1, limit = limit, under = limit and count or nil, capped = capped }
   end
   Refresh()
 end
@@ -1236,16 +1209,13 @@ Refresh = function()
       end
       if state.short then lines[#lines + 1] = RED .. "Only " .. state.need .. " on the AH.|r" end
     elseif ph == "ready" and state.kind == "item" then
-      local per = state.auction and state.auction.per or 0
-      lines[#lines + 1] = "This auction: " .. state.need .. " for " .. Money(state.quote)
-      lines[#lines + 1] = "Each " .. Money(per) .. "  " .. Diff(per, Each(x))
+      lines[#lines + 1] = "Cheapest: " .. Money(state.quote) .. " each  " .. Diff(state.quote, Each(x))
       if state.limit then
         lines[#lines + 1] = GREY .. state.under .. (state.capped and " at or under " or " listed at or under ")
           .. Money(state.limit) .. (state.capped and " each fit the spend target" or " each")
           .. ": one click an auction.|r"
-      elseif state.need > need then
-        lines[#lines + 1] = GREY .. (state.cheaper and "A bigger stack, and it costs less than the amount would.|r"
-          or "The smallest stack up is more than you need.|r")
+      else
+        lines[#lines + 1] = GREY .. state.auction.up .. " up at this price. One click buys one.|r"
       end
     elseif ph == "buying" then lines[#lines + 1] = GREY .. "Buying...|r"
     elseif ph == "checking" then lines[#lines + 1] = GREY .. "Checking the purchase went through...|r"
@@ -2148,12 +2118,14 @@ local function Build()
       drop.sel = i
       LightRow()
     end)
+    -- on the press, not the release: nothing between the two can take the row away
+    row:RegisterForClicks("LeftButtonDown")
     row:SetScript("OnClick", function() AddTyped(drop.found[i]) end)
     drop.rows[i] = row
   end
   drop:Hide()
   local function FillDrop()
-    local found = p.addBox:HasFocus() and Suggestions(p.addBox:GetText()) or {}
+    local found = (p.addBox:HasFocus() or drop:IsMouseOver()) and Suggestions(p.addBox:GetText()) or {}
     drop.found = found
     if #found == 0 then
       drop:Hide()
@@ -2183,6 +2155,7 @@ local function Build()
   AddTyped = function(pick)
     local text = p.addBox:GetText()
     if not pick and drop:IsShown() and not IdForName(TypedName(text)) then pick = drop.found[drop.sel] end
+    drop:Hide()
     p.addBox:ClearFocus()
     if AddItem(text, pick) then p.addBox:SetText("") end
   end
@@ -2203,7 +2176,15 @@ local function Build()
   p.addBox:SetScript("OnEnterPressed", function() AddTyped() end)
   p.addBox:SetScript("OnEscapePressed", function(self) self:SetText("") self:ClearFocus() end)
   p.addBox:SetScript("OnEditFocusGained", FillDrop)
-  p.addBox:SetScript("OnEditFocusLost", function() drop:Hide() end)
+  -- The game takes the cursor out of the box as the mouse goes down anywhere else, a row of the
+  -- list included. With the pointer on the list it stays up, so that click still lands.
+  p.addBox:SetScript("OnEditFocusLost", function()
+    if not drop:IsMouseOver() then drop:Hide() end
+  end)
+  -- Up without the cursor in the box: it goes once the pointer leaves it. (Only runs while shown.)
+  drop:SetScript("OnUpdate", function(self)
+    if not p.addBox:HasFocus() and not self:IsMouseOver() then self:Hide() end
+  end)
   p.addBox:SetScript("OnArrowPressed", function(_, key)
     if not drop:IsShown() then return end
     local n = #drop.found

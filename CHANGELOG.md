@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.1
+
+- **Items that don't stack were read wrong.** The auction house groups identical auctions into one row: 83 Wizard Oil at 77s 48c each. The dock read that row as one stack of 83 for 77s 48c in total. It now reads it as the game means it: a price each, and one purchase buys one.
+- What that fixes: the dock offered a dearer single auction over a cheaper group; one purchase from a group was counted as the whole group bought; and "Buy all at or under" could buy from a group priced over your limit, because it divided the price by the group's size.
+- The "bigger stack" rule from 0.11.0 is gone. It came from the same misreading.
+- The item panel now says "Cheapest: X each" and how many are up at that price.
+- The Add item list takes clicks. The game takes the cursor out of the box as the mouse goes down, which closed the list before the click landed.
+- Core `MINOR` 20.
+
 ## 0.11.0
 
 - **Add item searches as you type.** From the second letter, the items Auctionator has prices for show under the box, with icon and price. Up and Down pick one, Enter or a click adds it. Names come from AuctionatorSync's name book when it's installed, else from the items your game has already loaded.
