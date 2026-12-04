@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.11.0
+
+- **Add item searches as you type.** From the second letter, the items Auctionator has prices for show under the box, with icon and price. Up and Down pick one, Enter or a click adds it. Names come from AuctionatorSync's name book when it's installed, else from the items your game has already loaded.
+- A whole item name typed out is still added as typed, so an item Auctionator has no price for can go on a list.
+- The price each and the spend target are now three boxes: gold, silver, copper. Tab moves between them, Enter saves. The typed `1g 17s 50c` text is gone.
+- A stack bigger than the amount you want is now bought when the whole stack costs no more than the amount would. The dock used to offer 1 for 1g 22s while 3 for 78s was up.
+- Core `MINOR` 19.
+
+## 0.10.0
+
+- The **Shopping List** button in the auction house title bar is always there now, with or without a shopping list. It used to appear only once a list existed.
+- **New** (beside the list picker) makes a shopping list in the dock: type a name and press Enter. The list is kept with Auctionator's shopping lists.
+- **Add item** (on the plan's heading line) puts an item on the list you're on: type its name or item ID and press Enter, or click in the box and shift-click the item. An amount goes on the end, like `Wizard Oil x20`. Not on craft lists.
+- Right-click a plan row to take that item off the list.
+- **Spend up to**, under the "Buy all at or under" price: the most to spend on that item, like `60g`. The dock buys the cheapest at or under your price until that much is spent, then the item is finished. Empty the box for no target.
+- A finished item bought by price, clicked again, now stays open when there is nothing more to buy, so you can raise its price or its spend target. Skip, or picking another item, closes it again.
+- A list's maker can suggest the target: `budget` (copper in all) on a `SetListPlan` entry.
+- Core `MINOR` 18.
+
+## 0.9.0
+
+- **Buy all at or under a price.** Under the Buy button there is a tick and a price box. Type the most you'll pay for one, like `1g 17s 50c`, and press Enter: the dock counts every one listed at or under that price and buys them, whatever amount the list had.
+- The clicks are the same as before. A commodity is one Buy now and one Confirm for the lot. Separate auctions are one click each, cheapest each first, until none is left under the price.
+- If listings sell between the search and the AH's quote, the quote would include dearer ones. The dock counts again by itself once; if it happens a second time it says how much over the quote is and leaves the choice to you.
+- A bought row of an item bought by price can be clicked to look for more under the price later.
+- Typing an amount, unticking, or emptying the price box goes back to a fixed amount. Not on craft lists: their amounts come from the crafts count.
+- A list's maker can suggest the price: `limit` (copper each) on a `SetListPlan` entry shows in the box, unticked.
+- The price needs its letters. A bare `50` is refused, since it could mean gold or silver.
+- Core `MINOR` 17.
+
 ## 0.8.0
 
 - **Craft lists.** An addon can send one craft to the dock instead of a fixed list: `ShoppingDock.SetCraftList(listName, craft)` with one craft's reagents. The dock shows a header for it: the item's icon and name, a **Crafts** count with - and + (Shift for 10), the cost of 1 and of the count, the profit when the addon sends a sale price, and the vendor reagents to pick up.

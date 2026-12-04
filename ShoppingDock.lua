@@ -7,9 +7,11 @@
 -- costs now against what the list expected, and Buy buys it: a commodity in one purchase for
 -- the whole amount, an auction one stack at a time. Then the next item.
 --
--- Lists are read from Auctionator's saved lists, never changed. What an item was expected to
--- cost comes from the plan the list's maker registered (ShoppingDock.SetListPlan), else from
--- Auctionator's price when the dock first saw the list ("Listed at").
+-- Lists live in Auctionator's saved lists. The dock reads them and changes one only when asked to
+-- here: New makes a list, the Add item box puts an item on it, a right-click on a plan row takes
+-- one off (and it writes craft lists itself). What an item was expected to cost comes from the
+-- plan the list's maker registered (ShoppingDock.SetListPlan), else from Auctionator's price when
+-- the dock first saw the list ("Listed at").
 --
 -- This file runs on its own: other addons can copy it in. Every copy loads, but only one runs.
 -- The newest MINOR takes the global ShoppingDock table (the same MINOR: whichever loaded first),
@@ -18,8 +20,13 @@
 --
 -- Buying needs a click (the game only allows a purchase from one). A commodity is two clicks:
 -- Buy now asks the AH for the exact price (StartCommoditiesPurchase), then Confirm buys at it.
+--
+-- Buying by price: with "Buy all at or under" ticked the amount is everything listed at or under
+-- the price typed, whatever the list said. The clicks stay the same: a commodity is one Buy now
+-- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
+-- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 16
+local MINOR = 19
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -36,13 +43,14 @@ local function Active() return _G.ShoppingDock == SD end
 local CALLER = "ShoppingDock"
 -- C_AuctionHouse, looked up when used (not when this file loads)
 local AH = setmetatable({}, { __index = function(_, k) return C_AuctionHouse and C_AuctionHouse[k] end })
-local W, ROW_H, MAX_ROWS, LIST_TOP, FOOT = 380, 18, 40, 268, 40
+local W, ROW_H, MAX_ROWS, LIST_TOP, FOOT = 380, 18, 40, 322, 40
 local GREY, GREEN, RED, GOLD = "|cff8a8a8a", "|cff40ff40", "|cffff5050", "|cffffd100"
 local ICON_DONE = "Interface\\RaidFrame\\ReadyCheck-Ready"
 local BUY_TIMEOUT = 8 -- seconds a purchase waits for its answer before the dock checks again
 local CHECK_WAIT = 5 -- after an AH error or no answer, seconds more to wait for a success signal
 local LATE_WINDOW = 120 -- seconds a success signal still counts a purchase the dock gave up on
 local SCAN_TIMEOUT = 5 -- seconds a list rescan waits on one item before moving on
+local MORE_MAX = 10 -- times one search asks the AH for more listings under a price limit
 
 local panel
 local atAH = false
@@ -92,7 +100,9 @@ end
 -- Saved data: ShoppingDockDB = { enabled, active = listName, lists = { [listName] = L }, ... }
 --   L = { items = { [key] = rec }, plan = { [itemID] = { qty, planned, name } }, forgotten,
 --         focus = key of the item picked from the plan rows, source = the addon that made it }
---   rec = { id, bought, spent, base (price each when first seen), want (amount set here), skipped }
+--   rec = { id, bought, spent, base (price each when first seen), want (amount set here), skipped,
+--           limit (copper each, typed here), all (buy everything at or under the limit),
+--           budget (the spend target typed here: copper in all; 0 = none, over the plan's) }
 --   L.craft (a craft list, from SetCraftList) = { id, name, icon, makes, count, sell, reagents =
 --     { { id, name, per, have, price, vendor } } }: one craft's reagents and how many crafts; what
 --     to buy is per x count - have. count is kept here, so the dock opens on the last one you set.
@@ -354,6 +364,37 @@ end
 
 local function Remaining(x) return Want(x) - x.rec.bought end
 
+-- Buying by price. The limit is copper each: the one typed in the dock, else the one the list's
+-- maker put on its plan. With rec.all set the amount is everything listed at or under it. Not for
+-- craft lists: their amounts come from the crafts count.
+local function LimitOf(x) return x.rec.limit or (x.plan and x.plan.limit) or nil end
+
+local function Limit(x)
+  if x.craft or not x.rec.all then return nil end
+  return LimitOf(x)
+end
+
+-- The spend target for an item bought by price, copper in all: the one typed in the dock, else
+-- the one on the maker's plan. A typed 0 means none, over the plan's.
+local function BudgetOf(x)
+  local b = x.rec.budget
+  if b == nil then b = x.plan and x.plan.budget end
+  return b and b > 0 and b or nil
+end
+
+-- what's left of it (nil: no target)
+local function Room(x)
+  local b = BudgetOf(x)
+  return b and math.max(0, b - x.rec.spent) or nil
+end
+
+-- The amount follows what a search found under the limit. Nothing under it: an item with some
+-- bought is finished; one with none bought stays open, one short.
+local function FollowLimit(x, count)
+  local rec = x.rec
+  rec.want = rec.bought + ((count == 0 and rec.bought == 0) and 1 or count)
+end
+
 -- how many of an item you have: bags and bank
 local function Owned(id)
   local f = (C_Item and C_Item.GetItemCount) or GetItemCount
@@ -440,7 +481,7 @@ local function CancelQuote()
   end
 end
 
-local Refresh, UpdateButton, ForgetList, ResetList
+local Refresh, UpdateButton, ForgetList, ResetList, NewList, AddItem, RemoveItem
 
 local function SendQuery()
   if state.phase == "find" then
@@ -537,46 +578,201 @@ local function ItemCover(itemKey, need)
   return total, math.min(got, need)
 end
 
+-- Commodity listings at or under `limit` each (never your own), cheapest first. With `room`
+-- (what's left of a spend target) only as many as that pays for. Returns total copper, how many,
+-- whether the AH may hold more under the limit than it has sent so far, and whether the spend
+-- target cut the count short.
+local function CommodityUnder(id, limit, room)
+  local tiers, top = {}, nil
+  for i = 1, (AH.GetNumCommoditySearchResults(id) or 0) do
+    local r = AH.GetCommoditySearchResultInfo(id, i)
+    if r and r.unitPrice and r.quantity then
+      top = math.max(top or 0, r.unitPrice)
+      if r.unitPrice <= limit then
+        local qty = r.quantity - (r.containsOwnerItem and (r.numOwnerItems or r.quantity) or 0)
+        if qty > 0 then tiers[#tiers + 1] = { each = r.unitPrice, qty = qty } end
+      end
+    end
+  end
+  table.sort(tiers, function(a, b) return a.each < b.each end)
+  local total, count, capped = 0, 0, false
+  for _, t in ipairs(tiers) do
+    local take = t.qty
+    if room then
+      local can = math.max(0, math.floor((room - total) / t.each))
+      if can < take then take, capped = can, true end
+    end
+    total, count = total + take * t.each, count + take
+    if capped then break end
+  end
+  local more = not capped and top ~= nil and top <= limit and AH.HasFullCommoditySearchResults ~= nil
+    and not AH.HasFullCommoditySearchResults(id)
+  return total, count, more, capped
+end
+
+-- The same for separate auctions, each stack priced per unit: total, how many, the cheapest each
+-- of them (the one to buy next), and whether the spend target left some out. A stack is bought
+-- whole, so one that doesn't fit what's left of the target is passed over for a smaller one.
+local function ItemUnder(itemKey, limit, room)
+  local stacks = {}
+  for i = 1, (AH.GetNumItemSearchResults(itemKey) or 0) do
+    local r = AH.GetItemSearchResultInfo(itemKey, i)
+    if r and r.buyoutAmount and r.buyoutAmount > 0 and not r.containsOwnerItem then
+      local qty = math.max(1, r.quantity or 1)
+      local per = r.buyoutAmount / qty
+      if per <= limit then
+        stacks[#stacks + 1] = { auctionID = r.auctionID, buyout = r.buyoutAmount, qty = qty, per = per }
+      end
+    end
+  end
+  table.sort(stacks, function(a, b)
+    if a.per ~= b.per then return a.per < b.per end
+    return a.buyout < b.buyout
+  end)
+  local total, count, best, capped = 0, 0, nil, false
+  for _, s in ipairs(stacks) do
+    if room and total + s.buyout > room then
+      capped = true
+    else
+      total, count = total + s.buyout, count + s.qty
+      best = best or s
+    end
+  end
+  return total, count, best, capped
+end
+
+-- What a rescan keeps for an item: what buying the rest costs now and how many the AH covers.
+-- For an item bought by price the amount is set from what is under the limit first.
+local function CommodityNow(x, id)
+  local limit = Limit(x)
+  if not limit then return CommodityCover(id, Remaining(x)) end
+  local total, count = CommodityUnder(id, limit, Room(x))
+  FollowLimit(x, count)
+  return total, count
+end
+
+local function ItemNow(x, itemKey)
+  local limit = Limit(x)
+  if not limit then return ItemCover(itemKey, Remaining(x)) end
+  local total, count = ItemUnder(itemKey, limit, Room(x))
+  FollowLimit(x, count)
+  return total, count
+end
+
+-- A finished item bought by price that the player clicked back onto (its key). It stays open
+-- with nothing to buy, so its price or spend target can be changed; anything else moves on.
+local held
+
+-- Leaving a held item: unless its search found some to buy, it goes back to finished.
+local function Release()
+  local key = held
+  held = nil
+  local x = key and FindItem(key)
+  local found = state.key == key and (state.phase == "start" or state.phase == "price" or state.phase == "ready")
+  if x and not found and x.rec.bought > 0 and Limit(x) then x.rec.want = x.rec.bought end
+end
+
+-- Bought by price, with some bought and nothing more to buy: nothing is left under the limit, or
+-- the spend target is used up. The item is finished and the dock moves on, unless it is held.
+local function LimitDone(x, limit, capped, kind)
+  if held == x.key then
+    x.rec.want = x.rec.bought + 1
+    NoteNow(x, 0, 0)
+    state = { phase = "none", id = x.rec.id, key = x.key, kind = kind, limit = limit, capped = capped }
+    Refresh()
+    return
+  end
+  Print(x.name .. ": " .. (capped and ("spend target of " .. Money(BudgetOf(x) or 0) .. " reached.")
+    or ("nothing more at or under " .. Money(limit) .. " each.")))
+  state = { phase = "idle" }
+  Search()
+end
+
 -- Commodity listings for what's left of the item: what the cheapest of them would cost.
 -- The exact quote waits for the Buy now click (StartCommoditiesPurchase wants one).
 local function OnCommodity(id)
   local x = Current()
-  if not (x and state.id == id and (state.phase == "search" or state.phase == "none")) then return end
-  local need = Remaining(x)
-  local total, covered = CommodityCover(id, need)
+  if not (x and state.id == id) then return end
+  local limit = Limit(x)
+  -- bought by price, more listings can come in after the first answer: count again then
+  if not (state.phase == "search" or state.phase == "none" or (limit and state.phase == "start")) then return end
+  local need, total, covered, capped
+  local asked = state.asked or 0
+  if limit then
+    local more
+    total, covered, more, capped = CommodityUnder(id, limit, Room(x))
+    if more and asked < MORE_MAX and AH.RequestMoreCommoditySearchResults then
+      asked = asked + 1
+      pcall(AH.RequestMoreCommoditySearchResults, id) -- answered with COMMODITY_SEARCH_RESULTS_ADDED
+    end
+    FollowLimit(x, covered)
+    if covered == 0 and x.rec.bought > 0 then
+      LimitDone(x, limit, capped, "commodity")
+      return
+    end
+    need = covered
+  else
+    need = Remaining(x)
+    total, covered = CommodityCover(id, need)
+  end
   NoteNow(x, total, covered)
   if covered == 0 then
-    state = { phase = "none", id = id, key = x.key, kind = "commodity" }
+    state = { phase = "none", id = id, key = x.key, kind = "commodity", limit = limit, asked = asked,
+      capped = capped }
   else
     state = { phase = "start", id = id, key = x.key, kind = "commodity", need = covered, estimate = total,
-      short = covered < need }
+      short = covered < need, limit = limit, asked = asked, capped = capped }
   end
   Refresh()
 end
 
 -- Separate auctions. Buying one buys its whole stack, so: the cheapest each among stacks that
--- don't overshoot what's left, else the cheapest stack outright. Never your own.
+-- don't overshoot what's left. A bigger stack is taken when none fits, or when the whole of it
+-- costs no more than the amount would at that price. Never your own.
 local function OnItem(itemKey)
   local x = Current()
   if not (x and type(itemKey) == "table" and state.id == itemKey.itemID and state.phase == "search") then return end
+  local limit = Limit(x)
+  if limit then
+    -- bought by price: the cheapest each under the limit, one auction a click, until none is left
+    local total, count, best, capped = ItemUnder(itemKey, limit, Room(x))
+    FollowLimit(x, count)
+    if count == 0 and x.rec.bought > 0 then
+      LimitDone(x, limit, capped, "item")
+      return
+    end
+    NoteNow(x, total, count)
+    if not best then
+      state = { phase = "none", id = itemKey.itemID, key = x.key, kind = "item", limit = limit, capped = capped }
+    else
+      state = { phase = "ready", id = itemKey.itemID, key = x.key, kind = "item", auction = best, quote = best.buyout,
+        need = best.qty, limit = limit, under = count, capped = capped }
+    end
+    Refresh()
+    return
+  end
   local need = Remaining(x)
   NoteNow(x, ItemCover(itemKey, need))
-  local fit, any
+  local fit, over
   for i = 1, (AH.GetNumItemSearchResults(itemKey) or 0) do
     local r = AH.GetItemSearchResultInfo(itemKey, i)
     if r and r.buyoutAmount and r.buyoutAmount > 0 and not r.containsOwnerItem then
       local qty = math.max(1, r.quantity or 1)
       local a = { auctionID = r.auctionID, buyout = r.buyoutAmount, qty = qty, per = r.buyoutAmount / qty }
-      if qty <= need and (not fit or a.per < fit.per) then fit = a end
-      if not any or a.buyout < any.buyout then any = a end
+      if qty <= need then
+        if not fit or a.per < fit.per then fit = a end
+      elseif not over or a.buyout < over.buyout then
+        over = a
+      end
     end
   end
-  local best = fit or any
+  local cheaper = fit and over and over.buyout <= fit.per * need
+  local best = (cheaper and over) or fit or over
   if not best then
     state = { phase = "none", id = itemKey.itemID, key = x.key, kind = "item" }
   else
     state = { phase = "ready", id = itemKey.itemID, key = x.key, kind = "item", auction = best, quote = best.buyout,
-      need = best.qty }
+      need = best.qty, cheaper = cheaper or nil }
   end
   Refresh()
 end
@@ -588,11 +784,16 @@ end
 -- but keeps the purchase for LATE_WINDOW seconds so a late success still counts it once.
 local pending
 
+-- Bought by price: the item whose quote came back over what the search counted, so the dock
+-- counted again. Kept so it does that once and not round in circles.
+local moved
+
 -- credit the pending purchase to its item, once
 local function Settle()
   local p = pending
   pending = nil
   if not p then return end
+  moved, held = nil, nil
   for _, x in ipairs(Items(p.list) or {}) do
     if x.key == p.key then
       x.rec.bought = x.rec.bought + p.need
@@ -705,13 +906,18 @@ end
 local function Skip()
   if not Active() then return end
   local x = Current()
-  if x then x.rec.skipped = true end
+  if x then
+    -- a finished item opened again to look for more: Skip closes it as bought, not as skipped
+    if held == x.key and x.rec.bought > 0 then x.rec.want = x.rec.bought else x.rec.skipped = true end
+  end
+  held = nil
   Search()
 end
 
 -- Put the dock on another list.
 local function SelectList(name)
   if not (Active() and type(name) == "string" and FindRaw(name)) then return end
+  Release()
   Store().active = name
   Track(name).forgotten = nil
   if panel then
@@ -728,8 +934,15 @@ local function FocusItem(key)
   if not (Active() and name and key) or state.phase == "buying" or state.phase == "checking" then return end
   local x = FindItem(key)
   if not x then return end
+  if held ~= key then Release() end
   x.rec.skipped = nil
-  if IsDone(x) then return end
+  if IsDone(x) then
+    -- bought by price: look for more under the limit, and stay on it if there is none, so the
+    -- price or the spend target can be changed. Anything else bought has nothing left.
+    if not Limit(x) then return end
+    x.rec.want = x.rec.bought + 1
+    held = key
+  end
   Track(name).focus = key
   if panel then panel.scrolled = true end
   Search()
@@ -828,7 +1041,7 @@ local function ScanCommodity(id)
   local S = state.scan
   if not (S and S.mode == "search" and S.id == id) then return false end
   local x = FindItem(S.key)
-  if x then NoteNow(x, CommodityCover(id, Remaining(x))) end
+  if x then NoteNow(x, CommodityNow(x, id)) end
   ScanNext()
   return true
 end
@@ -837,7 +1050,7 @@ local function ScanItem(itemKey)
   local S = state.scan
   if not (S and S.mode == "search" and type(itemKey) == "table" and S.id == itemKey.itemID) then return false end
   local x = FindItem(S.key)
-  if x then NoteNow(x, ItemCover(itemKey, Remaining(x))) end
+  if x then NoteNow(x, ItemNow(x, itemKey)) end
   ScanNext()
   return true
 end
@@ -931,12 +1144,14 @@ Refresh = function()
   local x, idx, items = Current()
   local count = #DockLists()
   if not items then
-    panel.listName:SetText(GREY .. (count > 0 and "Click to pick a list" or "No shopping lists") .. "|r")
+    panel.listName:SetText(GREY .. (count > 0 and "Click to pick a list" or "No shopping lists yet") .. "|r")
     panel.progress:SetText("")
-    panel.summary:SetText(GREY .. "Works through any Auctionator shopping list. Make one in Auctionator's "
-      .. "Shopping tab or from an addon (CraftRoute, CrateCost...). New lists open here by themselves.|r")
+    panel.summary:SetText(GREY .. "Press New to make a list here, then add items to it. Lists made in "
+      .. "Auctionator's Shopping tab or by an addon (CraftRoute, CrateCost...) open here by themselves.|r")
     panel.item:SetText("") panel.itemInfo:SetText("") panel.icon:Hide()
     panel.buy:Disable() panel.buy:SetText("Buy") panel.skip:Disable() panel.amount:Hide()
+    panel.limitRow:Hide()
+    panel.addRow:Hide()
     panel.rescanItem:Disable() panel.rescanList:Disable() panel.rescanList:SetText("Rescan list")
     CraftHeader(nil)
     for _, r in ipairs(panel.rows) do r:Hide() end
@@ -946,6 +1161,7 @@ Refresh = function()
   panel.listName:SetText(GOLD .. name .. "|r")
   local craft = Track(name).craft
   CraftHeader(craft)
+  panel.addRow:SetShown(not craft)
   -- summary: expected, spent (against what the bought part was expected to cost), left
   local expected, spent, expectedDone, doneN, left, anyPlan, unknown = 0, 0, 0, 0, 0, false, 0
   for _, it in ipairs(items) do
@@ -1003,36 +1219,72 @@ Refresh = function()
     elseif ph == "find" then lines[#lines + 1] = GREY .. "Looking the item up on the AH...|r"
     elseif ph == "start" or ph == "price" then
       lines[#lines + 1] = "Now ~" .. Money(state.estimate) .. "  " .. Diff(state.estimate, PlannedFor(x, state.need))
+      if state.limit then
+        lines[#lines + 1] = state.capped
+          and (state.need .. " at or under " .. Money(state.limit) .. " each fit the spend target.")
+          or ("All " .. state.need .. " listed at or under " .. Money(state.limit) .. " each.")
+      end
       lines[#lines + 1] = GREY .. (ph == "price" and "Asking the AH for the exact price...|r"
         or "Buy now asks for the exact price, then Confirm buys.|r")
       if state.short then lines[#lines + 1] = RED .. "Only " .. state.need .. " on the AH.|r" end
     elseif ph == "ready" and state.kind == "commodity" then
       lines[#lines + 1] = "Exact " .. Money(state.quote) .. "  " .. Diff(state.quote, PlannedFor(x, state.need))
       lines[#lines + 1] = GREY .. "Confirm to buy " .. state.need .. " at this price.|r"
+      if state.over then
+        lines[#lines + 1] = RED .. Money(state.over) .. " over the count: some now cost more than your price. "
+          .. "Rescan item.|r"
+      end
       if state.short then lines[#lines + 1] = RED .. "Only " .. state.need .. " on the AH.|r" end
     elseif ph == "ready" and state.kind == "item" then
       local per = state.auction and state.auction.per or 0
       lines[#lines + 1] = "This auction: " .. state.need .. " for " .. Money(state.quote)
       lines[#lines + 1] = "Each " .. Money(per) .. "  " .. Diff(per, Each(x))
-      if state.need > need then lines[#lines + 1] = GREY .. "The smallest stack up is more than you need.|r" end
+      if state.limit then
+        lines[#lines + 1] = GREY .. state.under .. (state.capped and " at or under " or " listed at or under ")
+          .. Money(state.limit) .. (state.capped and " each fit the spend target" or " each")
+          .. ": one click an auction.|r"
+      elseif state.need > need then
+        lines[#lines + 1] = GREY .. (state.cheaper and "A bigger stack, and it costs less than the amount would.|r"
+          or "The smallest stack up is more than you need.|r")
+      end
     elseif ph == "buying" then lines[#lines + 1] = GREY .. "Buying...|r"
     elseif ph == "checking" then lines[#lines + 1] = GREY .. "Checking the purchase went through...|r"
-    elseif ph == "none" then lines[#lines + 1] = RED .. "None on the AH.|r"
+    elseif ph == "none" then
+      lines[#lines + 1] = RED .. (state.capped and "The spend target doesn't cover one more at this price.|r"
+        or state.limit and ("None at or under " .. Money(state.limit) .. " each on the AH.|r")
+        or "None on the AH.|r")
     elseif not atAH then lines[#lines + 1] = GREY .. "Open the auction house to buy.|r" end
     if pending and pending.key == x.key and pending.list == name and ph ~= "buying" and ph ~= "checking"
       and GetTime() - pending.t <= LATE_WINDOW then
       lines[#lines + 1] = RED .. "The last purchase of this wasn't confirmed. Check chat for \"You won\" before buying again.|r"
     end
     panel.itemInfo:SetText(table.concat(lines, "\n"))
+    -- buy by price: the tick and the price each (not on a craft list)
+    panel.limitRow:SetShown(not x.craft)
+    if not x.craft then
+      local busy = ph == "buying" or ph == "checking" or ph == "scan"
+      panel.all.tick:SetShown(x.rec.all and true or false)
+      panel.all:SetEnabled(not busy)
+      panel.limit:SetEnabled(not busy)
+      if not panel.limit:HasFocus() then panel.limit:Set(LimitOf(x)) end
+      panel.budget:SetEnabled(not busy)
+      if not panel.budget:HasFocus() then panel.budget:Set(BudgetOf(x)) end
+    end
   else
     panel.icon:Hide()
     panel.amount:Hide()
-    panel.item:SetText(GREEN .. "All bought.|r")
-    panel.itemInfo:SetText("")
+    panel.limitRow:Hide()
+    if #items == 0 then
+      panel.item:SetText(GREY .. "Nothing on this list yet.|r")
+      panel.itemInfo:SetText(GREY .. "Type an item's name in the Add item box below and press Enter.|r")
+    else
+      panel.item:SetText(GREEN .. "All bought.|r")
+      panel.itemInfo:SetText("")
+    end
   end
   -- the button
   if not x then
-    panel.buy:SetText("Done") panel.buy:Disable()
+    panel.buy:SetText(#items == 0 and "Buy" or "Done") panel.buy:Disable()
   elseif ph == "ready" and state.kind == "commodity" then
     panel.buy:SetText("Confirm  " .. Money(state.quote)) panel.buy:Enable()
   elseif ph == "ready" then
@@ -1080,6 +1332,8 @@ Refresh = function()
       r.check:SetShown(done)
       local label = it.name .. " x" .. Want(it)
       r.key, r.label, r.done = it.key, label, done
+      r.more = done and Limit(it) ~= nil
+      r.removable = not craft
       -- a craft list's columns: have/need for the crafts count, price each
       r.text:SetPoint("RIGHT", craft and r.mid or r.cost, "LEFT", -6, 0)
       if craft and it.craft then
@@ -1133,10 +1387,66 @@ local function SaveAmount(box)
   local x = Current()
   if x and n and n >= 1 and x.rec.bought + n ~= Want(x) then
     x.rec.want = x.rec.bought + math.floor(n)
+    x.rec.all = nil -- an amount typed here is a fixed amount: buying by price goes off
     Search()
   else
     Refresh()
   end
+end
+
+local function Busy() return state.phase == "buying" or state.phase == "checking" or state.phase == "scan" end
+
+-- The price boxes: a new price, or Enter on the one shown, turns buying by price on. Emptied, it
+-- goes off and the list's own amount is back. price is copper, nil when the boxes are empty.
+local function SaveLimit(price, entered)
+  local x = Current()
+  if not (Active() and x) or x.craft or Busy() then
+    Refresh()
+    return
+  end
+  if price then
+    if entered or price ~= LimitOf(x) then
+      x.rec.limit, x.rec.all = price, true
+      Search()
+      return
+    end
+  elseif x.rec.limit or x.rec.all then
+    x.rec.limit, x.rec.all, x.rec.want = nil, nil, nil
+    Search()
+    return
+  end
+  Refresh()
+end
+
+-- The spend target boxes: the most to spend on this item while buying by price. Emptied, there
+-- is none (a plan's own target is switched off with 0).
+local function SaveBudget(amount)
+  local x = Current()
+  if not (Active() and x) or x.craft or Busy() or amount == BudgetOf(x) then
+    Refresh()
+    return
+  end
+  if amount then
+    x.rec.budget = amount
+  else
+    x.rec.budget = (x.plan and x.plan.budget) and 0 or nil
+  end
+  if Limit(x) then Search() else Refresh() end
+end
+
+-- The tick: on with a price, off back to the list's own amount. No price yet: type one first.
+local function ToggleAll()
+  local x = Current()
+  if not (Active() and x) or x.craft or Busy() then return end
+  if x.rec.all then
+    x.rec.all, x.rec.want = nil, nil
+  elseif LimitOf(x) then
+    x.rec.all = true
+  else
+    panel.limit:SetFocus()
+    return
+  end
+  Search()
 end
 
 -- The list picker: a dropdown under the list name with every Auctionator shopping list, grouped
@@ -1352,9 +1662,173 @@ ForgetList = function(name)
     L.focus, L.forgotten = nil, true
   end
   if s.active == name then s.active = nil end
+  held = nil
   if panel then panel.scrolled = false end
   Search()
   UpdateButton()
+end
+
+-- A price as three boxes: gold, silver, copper. commit(copper or nil, entered) runs on Enter and
+-- when the cursor leaves all three (not while it moves between them, and not if the dock has
+-- moved to another item meanwhile). Tab goes to the next box; Esc puts the old value back.
+local COINS = { { 44, 6, "Interface\\MoneyFrame\\UI-GoldIcon" }, { 24, 2, "Interface\\MoneyFrame\\UI-SilverIcon" },
+  { 24, 2, "Interface\\MoneyFrame\\UI-CopperIcon" } }
+local function MoneyBoxes(parent, commit)
+  local m = CreateFrame("Frame", nil, parent)
+  m:SetHeight(20)
+  m.boxes = {}
+  function m:Get()
+    local v = 0
+    for i, mult in ipairs({ 10000, 100, 1 }) do v = v + (tonumber(self.boxes[i]:GetText()) or 0) * mult end
+    return v > 0 and v or nil
+  end
+  function m:Set(copper)
+    copper = copper and math.floor(copper + 0.5) or 0
+    local parts = { math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100 }
+    for i, b in ipairs(self.boxes) do b:SetText(parts[i] > 0 and tostring(parts[i]) or "") end
+  end
+  function m:HasFocus()
+    for _, b in ipairs(self.boxes) do
+      if b:HasFocus() then return true end
+    end
+    return false
+  end
+  function m:SetFocus() self.boxes[1]:SetFocus() end
+  function m:SetEnabled(on)
+    for _, b in ipairs(self.boxes) do b:SetEnabled(on) end
+  end
+  -- extra(): one more line worked out when the tooltip opens, or nil
+  function m:Tip(title, text, extra)
+    for _, b in ipairs(self.boxes) do
+      b:SetScript("OnEnter", function(box)
+        GameTooltip:SetOwner(box, "ANCHOR_RIGHT")
+        GameTooltip:SetText(title)
+        GameTooltip:AddLine(text, 1, 1, 1, true)
+        local more = extra and extra()
+        if more then GameTooltip:AddLine(more, 1, 0.82, 0, true) end
+        GameTooltip:Show()
+      end)
+      b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    end
+  end
+  local function Key()
+    local x = Current()
+    return x and x.key
+  end
+  local left = 0
+  for i, coin in ipairs(COINS) do
+    local b = CreateFrame("EditBox", nil, m, "InputBoxTemplate")
+    b:SetSize(coin[1], 20)
+    b:SetPoint("LEFT", left + 6, 0)
+    b:SetAutoFocus(false)
+    b:SetNumeric(true)
+    b:SetMaxLetters(coin[2])
+    local icon = m:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(13, 13)
+    icon:SetPoint("LEFT", b, "RIGHT", 1, 0)
+    icon:SetTexture(coin[3])
+    left = left + 6 + coin[1] + 1 + 13 + 3
+    b:SetScript("OnEnterPressed", function(self)
+      m.done = true
+      self:ClearFocus()
+      m.done = nil
+      commit(m:Get(), true)
+    end)
+    b:SetScript("OnEscapePressed", function(self)
+      m.done = true
+      self:ClearFocus()
+      m.done = nil
+      Refresh()
+    end)
+    b:SetScript("OnTabPressed", function() m.boxes[i % #COINS + 1]:SetFocus() end)
+    b:SetScript("OnEditFocusGained", function(self)
+      m.key = m.key or Key()
+      self:HighlightText()
+    end)
+    b:SetScript("OnEditFocusLost", function()
+      if m.done then
+        m.key = nil
+        return
+      end
+      -- the cursor may only be moving to the next box: look once this key or click is over
+      C_Timer.After(0, function()
+        if m:HasFocus() then return end
+        local key = m.key
+        m.key = nil
+        if Active() and key and key == Key() and m:IsVisible() then commit(m:Get(), false) else Refresh() end
+      end)
+    end)
+    m.boxes[i] = b
+  end
+  m:SetWidth(left)
+  return m
+end
+
+-- Type-ahead for the Add item box: the items Auctionator has a price for, by name. Names come
+-- from AuctionatorSync's name book when it's installed, else from what the client already has
+-- cached (the server is asked nothing). Read when the box is typed in, at most once a minute.
+local SUGGEST_ROWS, SUGGEST_ROW_H = 8, 18
+local suggest = { names = {} }
+
+local function BuildSuggest()
+  local now = GetTime()
+  if suggest.built and now - suggest.built < 60 then return end
+  local out, seen = {}, {}
+  local book = SyncNames()
+  local cached = C_Item and C_Item.IsItemDataCachedByID
+  local nameOf = C_Item and C_Item.GetItemNameByID
+  local db = Auctionator and Auctionator.Database and Auctionator.Database.db
+  if type(db) == "table" then
+    for key in pairs(db) do
+      -- "20750", or gear as "g:itemID:..."; pets ("p:...") aren't items
+      local id = tonumber(key) or (type(key) == "string" and tonumber(key:match("^g:(%d+)")))
+      if id and not seen[id] then
+        seen[id] = true
+        local e = book and book[id]
+        local name = type(e) == "table" and (e[1] or e.name) or nil
+        if not name and cached and nameOf then
+          local ok, have = pcall(cached, id)
+          if ok and have then name = nameOf(id) end
+        end
+        if type(name) == "string" and name ~= "" then
+          out[#out + 1] = { id = id, name = name, lower = name:lower(),
+            quality = type(e) == "table" and tonumber(e[2] or e.quality) or nil }
+        end
+      end
+    end
+  end
+  table.sort(out, function(a, b) return a.lower < b.lower end)
+  suggest.names = out
+  suggest.built = #out > 0 and now or nil -- nothing found (Auctionator not ready yet): look again next time
+end
+
+-- the name part of what's typed: "wizard o x20" -> "wizard o"
+local function TypedName(text)
+  text = (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+  return text:match("^(.-)%s+x%s*%d*$") or text
+end
+
+-- up to SUGGEST_ROWS items whose name holds the text: the name itself first, then names that
+-- start with it, then a word that starts with it, then anywhere. A-Z within each.
+local function Suggestions(text)
+  local q = TypedName(text):lower()
+  if #q < 2 or q:find("|", 1, true) or q:match("^%d+$") then return {} end
+  BuildSuggest()
+  local groups = { {}, {}, {}, {} }
+  for _, e in ipairs(suggest.names) do
+    local at = e.lower:find(q, 1, true)
+    if at then
+      local g = (e.lower == q and 1) or (at == 1 and 2) or (e.lower:sub(at - 1, at - 1) == " " and 3) or 4
+      if #groups[g] < SUGGEST_ROWS then groups[g][#groups[g] + 1] = e end
+    end
+  end
+  local out = {}
+  for _, g in ipairs(groups) do
+    for _, e in ipairs(g) do
+      if #out < SUGGEST_ROWS then out[#out + 1] = e end
+    end
+  end
+  return out
 end
 
 local function Build()
@@ -1385,7 +1859,7 @@ local function Build()
   p.pick = CreateFrame("Button", nil, p, "BackdropTemplate")
   p.pick:SetHeight(22)
   p.pick:SetPoint("TOPLEFT", 16, -44)
-  p.pick:SetPoint("TOPRIGHT", -16, -44)
+  p.pick:SetPoint("TOPRIGHT", -74, -44)
   p.pick:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
   p.pick:SetBackdropColor(0.1, 0.1, 0.11, 1)
   p.pick:SetBackdropBorderColor(0.25, 0.25, 0.28, 1)
@@ -1401,6 +1875,46 @@ local function Build()
   arrow:SetText("v")
   p.pick:SetScript("OnClick", function(self) ToggleMenu(self) end)
   Tip(p.pick, "Shopping lists", "Click to pick which Auctionator shopping list the dock works through.")
+  -- New: a list made here. The picker turns into a box for its name: Enter makes the list, Esc or
+  -- New again backs out.
+  p.nameBox = CreateFrame("EditBox", nil, p, "InputBoxTemplate")
+  p.nameBox:SetHeight(22)
+  p.nameBox:SetPoint("TOPLEFT", 22, -44)
+  p.nameBox:SetPoint("TOPRIGHT", -76, -44)
+  p.nameBox:SetAutoFocus(false)
+  p.nameBox:SetMaxLetters(60)
+  p.nameBox.hint = p.nameBox:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+  p.nameBox.hint:SetPoint("LEFT", 2, 0)
+  p.nameBox.hint:SetText("Name the list, then press Enter")
+  local function NameDone()
+    p.nameBox:ClearFocus()
+    p.nameBox:Hide()
+    p.pick:Show()
+  end
+  p.nameBox:SetScript("OnTextChanged", function(self) self.hint:SetShown((self:GetText() or "") == "") end)
+  p.nameBox:SetScript("OnEnterPressed", function(self)
+    local text = self:GetText()
+    NameDone()
+    -- straight on to its first item
+    if NewList(text) and p.addRow:IsShown() then p.addBox:SetFocus() end
+  end)
+  p.nameBox:SetScript("OnEscapePressed", NameDone)
+  p.nameBox:Hide()
+  p.new = Button(p, "New", 52, 22, function()
+    if p.nameBox:IsShown() then
+      NameDone()
+      return
+    end
+    CloseMenu()
+    p.pick:Hide()
+    p.nameBox:SetText("")
+    p.nameBox.hint:Show()
+    p.nameBox:Show()
+    p.nameBox:SetFocus()
+  end)
+  p.new:SetPoint("TOPRIGHT", -16, -44)
+  Tip(p.new, "New list", "Make a shopping list here: type its name and press Enter, then add items with the "
+    .. "Add item box. The list is kept with Auctionator's shopping lists.")
   -- everything under the picker hangs off this; a craft list's header moves it down (SetShift)
   p.below = CreateFrame("Frame", nil, p)
   p.below:SetHeight(1)
@@ -1533,10 +2047,185 @@ local function Build()
   p.skip = Button(p, "Skip", 62, 24, Skip)
   p.skip:SetPoint("TOPRIGHT", p.below, "TOPRIGHT", -16, -218)
   Tip(p.skip, "Skip", "Move on without buying this one.")
+  -- Buy by price: a tick, and the most to pay for one
+  local lr = CreateFrame("Frame", nil, p)
+  p.limitRow = lr
+  lr:SetHeight(44)
+  lr:SetPoint("TOPLEFT", p.below, "TOPLEFT", 16, -247)
+  lr:SetPoint("TOPRIGHT", p.below, "TOPRIGHT", -16, -247)
+  p.all = CreateFrame("Button", nil, lr, "BackdropTemplate")
+  p.all:SetSize(16, 16)
+  p.all:SetPoint("TOPLEFT", 2, -2)
+  p.all:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
+  p.all:SetBackdropColor(0.1, 0.1, 0.11, 1)
+  p.all:SetBackdropBorderColor(0.25, 0.25, 0.28, 1)
+  p.all:SetHitRectInsets(0, -112, 0, 0) -- the words beside it click too
+  p.all.tick = p.all:CreateTexture(nil, "ARTWORK")
+  p.all.tick:SetPoint("TOPLEFT", 1, -1)
+  p.all.tick:SetPoint("BOTTOMRIGHT", -1, 1)
+  p.all.tick:SetTexture(ICON_DONE)
+  p.all.tick:Hide()
+  p.all:SetScript("OnClick", ToggleAll)
+  local al = lr:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+  al:SetPoint("LEFT", p.all, "RIGHT", 6, 0)
+  al:SetText("Buy all at or under")
+  p.limit = MoneyBoxes(lr, SaveLimit)
+  p.limit:SetPoint("LEFT", al, "RIGHT", 6, 0)
+  local el = lr:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+  el:SetPoint("LEFT", p.limit, "RIGHT", 2, 0)
+  el:SetText("each")
+  local BY_PRICE = "Buys every one listed at or under this price, whatever amount the list has. A commodity is "
+    .. "still Buy now and Confirm, for the lot. Separate auctions are one click each."
+  Tip(p.all, "Buy all at or under a price", BY_PRICE .. " Untick to go back to the list's amount.")
+  p.limit:Tip("Price each", "The most to pay for one: gold, silver, copper. Press Enter. " .. BY_PRICE
+    .. " Empty the boxes to turn it off.")
+  -- the spend target, under the price
+  p.budget = MoneyBoxes(lr, SaveBudget)
+  p.budget:SetPoint("TOPLEFT", p.limit, "BOTTOMLEFT", 0, -4)
+  local bl = lr:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+  bl:SetPoint("RIGHT", p.budget, "LEFT", -6, 0)
+  bl:SetText("Spend up to")
+  local bn = lr:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+  bn:SetPoint("LEFT", p.budget, "RIGHT", 2, 0)
+  bn:SetText("in all")
+  p.budget:Tip("Spend target", "The most to spend on this item while buying by price: gold, silver, copper. Press "
+    .. "Enter. The dock buys the cheapest at or under your price until this much is spent, then the item is "
+    .. "finished. Empty the boxes for no target.", function()
+    local x = Current()
+    return x and x.rec.spent > 0 and ("Spent on it so far: " .. Money(x.rec.spent)) or nil
+  end)
+  lr:Hide()
   -- the list
   local lt = p:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
   lt:SetPoint("TOPLEFT", p.below, "TOPLEFT", 18, -LIST_TOP + 16)
   lt:SetText("The plan")
+  -- Add item: on the plan's heading line. Not on a craft list, whose items come from the recipe.
+  local ar = CreateFrame("Frame", nil, p)
+  p.addRow = ar
+  ar:SetHeight(20)
+  ar:SetPoint("TOPLEFT", p.below, "TOPLEFT", 84, -LIST_TOP + 23)
+  ar:SetPoint("TOPRIGHT", p.below, "TOPRIGHT", -16, -LIST_TOP + 23)
+  p.addBox = CreateFrame("EditBox", nil, ar, "InputBoxTemplate")
+  -- the type-ahead: a list under the box, the first row lit. Up and Down move, Enter or a click adds.
+  local drop = CreateFrame("Frame", nil, p)
+  p.drop = drop
+  drop:SetFrameStrata("DIALOG")
+  drop:SetPoint("TOPLEFT", ar, "BOTTOMLEFT", 0, -2)
+  drop:SetPoint("TOPRIGHT", ar, "BOTTOMRIGHT", 0, -2)
+  drop:EnableMouse(true)
+  local dbg = drop:CreateTexture(nil, "BACKGROUND", nil, -8)
+  dbg:SetAllPoints()
+  dbg:SetColorTexture(0.25, 0.25, 0.28, 1)
+  local dfill = drop:CreateTexture(nil, "BACKGROUND", nil, -7)
+  dfill:SetPoint("TOPLEFT", 1, -1)
+  dfill:SetPoint("BOTTOMRIGHT", -1, 1)
+  dfill:SetColorTexture(0.03, 0.03, 0.035, 1)
+  drop.rows, drop.found, drop.sel = {}, {}, 1
+  local AddTyped
+  local function LightRow()
+    for i, row in ipairs(drop.rows) do row.sel:SetShown(i == drop.sel) end
+  end
+  for i = 1, SUGGEST_ROWS do
+    local row = CreateFrame("Button", nil, drop)
+    row:SetHeight(SUGGEST_ROW_H)
+    row:SetPoint("TOPLEFT", 3, -3 - (i - 1) * SUGGEST_ROW_H)
+    row:SetPoint("RIGHT", drop, "RIGHT", -3, 0)
+    row.sel = row:CreateTexture(nil, "BACKGROUND")
+    row.sel:SetAllPoints()
+    row.sel:SetColorTexture(1, 0.82, 0, 0.25)
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(14, 14)
+    row.icon:SetPoint("LEFT", 2, 0)
+    row.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    row.price = row:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    row.price:SetPoint("RIGHT", -3, 0)
+    row.text = row:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    row.text:SetPoint("LEFT", row.icon, "RIGHT", 5, 0)
+    row.text:SetPoint("RIGHT", row.price, "LEFT", -6, 0)
+    row.text:SetJustifyH("LEFT")
+    row.text:SetWordWrap(false)
+    row:SetScript("OnEnter", function()
+      drop.sel = i
+      LightRow()
+    end)
+    row:SetScript("OnClick", function() AddTyped(drop.found[i]) end)
+    drop.rows[i] = row
+  end
+  drop:Hide()
+  local function FillDrop()
+    local found = p.addBox:HasFocus() and Suggestions(p.addBox:GetText()) or {}
+    drop.found = found
+    if #found == 0 then
+      drop:Hide()
+      return
+    end
+    drop.sel = 1
+    for i, row in ipairs(drop.rows) do
+      local e = found[i]
+      if e then
+        local qc = e.quality and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[e.quality]
+        row.text:SetText((qc and qc.hex or "|cffffffff") .. e.name .. "|r")
+        row.icon:SetTexture((C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(e.id))
+          or "Interface\\Icons\\INV_Misc_QuestionMark")
+        local price = AuctionPrice(e.id)
+        row.price:SetText(price and (GREY .. Money(price) .. "|r") or "")
+        row:Show()
+      else
+        row:Hide()
+      end
+    end
+    drop:SetHeight(#found * SUGGEST_ROW_H + 6)
+    LightRow()
+    drop:Show()
+  end
+  -- Enter and Add take the lit row while the list is up. A whole item name typed out wins over
+  -- it, so an item Auctionator has no price for can still be added.
+  AddTyped = function(pick)
+    local text = p.addBox:GetText()
+    if not pick and drop:IsShown() and not IdForName(TypedName(text)) then pick = drop.found[drop.sel] end
+    p.addBox:ClearFocus()
+    if AddItem(text, pick) then p.addBox:SetText("") end
+  end
+  p.addBtn = Button(ar, "Add", 46, 20, function() AddTyped() end)
+  p.addBtn:SetPoint("RIGHT", 0, 0)
+  p.addBox:SetHeight(20)
+  p.addBox:SetPoint("LEFT", 6, 0)
+  p.addBox:SetPoint("RIGHT", p.addBtn, "LEFT", -6, 0)
+  p.addBox:SetAutoFocus(false)
+  if p.addBox.SetAltArrowKeyMode then p.addBox:SetAltArrowKeyMode(false) end
+  p.addBox.hint = p.addBox:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+  p.addBox.hint:SetPoint("LEFT", 2, 0)
+  p.addBox.hint:SetText("Add item: type a name")
+  p.addBox:SetScript("OnTextChanged", function(self)
+    self.hint:SetShown((self:GetText() or "") == "")
+    FillDrop()
+  end)
+  p.addBox:SetScript("OnEnterPressed", function() AddTyped() end)
+  p.addBox:SetScript("OnEscapePressed", function(self) self:SetText("") self:ClearFocus() end)
+  p.addBox:SetScript("OnEditFocusGained", FillDrop)
+  p.addBox:SetScript("OnEditFocusLost", function() drop:Hide() end)
+  p.addBox:SetScript("OnArrowPressed", function(_, key)
+    if not drop:IsShown() then return end
+    local n = #drop.found
+    if key == "DOWN" then drop.sel = drop.sel % n + 1 elseif key == "UP" then drop.sel = (drop.sel - 2) % n + 1 end
+    LightRow()
+  end)
+  local ADD_TIP = "Start typing an item's name: the items Auctionator has prices for show under the box. Up and "
+    .. "Down pick one, Enter or a click adds it. An item ID works too, or click in the box and shift-click the "
+    .. "item. Put an amount on the end like this: Wizard Oil x20. Right-click a row of the plan to take an item off."
+  Tip(p.addBox, "Add item", ADD_TIP)
+  Tip(p.addBtn, "Add item", ADD_TIP)
+  -- a shift-clicked item goes into the box while it has the cursor
+  local function TakeLink(link)
+    if Active() and type(link) == "string" and p.addBox:IsVisible() and p.addBox:HasFocus() then
+      p.addBox:SetText(link)
+    end
+  end
+  if hooksecurefunc then
+    if ChatFrameUtil and ChatFrameUtil.InsertLink then pcall(hooksecurefunc, ChatFrameUtil, "InsertLink", TakeLink) end
+    if ChatEdit_InsertLink then pcall(hooksecurefunc, "ChatEdit_InsertLink", TakeLink) end
+  end
+  ar:Hide()
   -- column heads for a craft list's rows (lined up with r.mid, r.each, r.cost)
   p.cols = CreateFrame("Frame", nil, p)
   p.cols:SetAllPoints(p.below)
@@ -1585,13 +2274,22 @@ local function Build()
     local hl = r:CreateTexture(nil, "HIGHLIGHT")
     hl:SetAllPoints()
     hl:SetColorTexture(1, 1, 1, 0.08)
-    r:SetScript("OnClick", function(self) FocusItem(self.key) end)
+    if r.RegisterForClicks then r:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
+    r:SetScript("OnClick", function(self, button)
+      if button == "RightButton" then
+        if self.removable then RemoveItem(self.key) end
+      else
+        FocusItem(self.key)
+      end
+    end)
     r:SetScript("OnEnter", function(self)
       if not self.key then return end
       GameTooltip:SetOwner(self, "ANCHOR_LEFT")
       GameTooltip:SetText(self.label or "")
       if self.detail then GameTooltip:AddLine(self.detail, 0.8, 0.8, 0.8, true) end
-      GameTooltip:AddLine(self.done and "Bought." or "Click to buy this one next.", 1, 1, 1, true)
+      GameTooltip:AddLine(self.more and "Bought. Click to look for more at or under your price."
+        or self.done and "Bought." or "Click to buy this one next.", 1, 1, 1, true)
+      if self.removable then GameTooltip:AddLine("Right-click to take it off the list.", 0.7, 0.7, 0.7, true) end
       GameTooltip:Show()
     end)
     r:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1668,6 +2366,8 @@ local function Build()
   p:SetScript("OnHide", function()
     UpdateButton()
     CloseMenu()
+    NameDone()
+    Release()
     if state.phase == "scan" then state = { phase = "idle" } end
     CancelQuote()
     if state.phase == "price" or state.phase == "ready" or state.phase == "start" then state = { phase = "idle" } end
@@ -1711,8 +2411,9 @@ end
 -- The Shopping List button in the auction house window's title bar, left of the close button,
 -- the same spot on every tab: bag icon, "Shopping List", how many items are left, and an arrow
 -- pointing right to where the dock opens.
--- It's there while there's at least one shopping list, pressed in while the dock is open;
--- a click opens or closes the dock.
+-- It's always there (unless the dock is switched off in settings), lists or no lists: with none,
+-- the dock it opens is where one is made. Pressed in while the dock is open; a click opens or
+-- closes the dock.
 local ahButton
 
 -- items still to buy on the dock's list (nil: no list picked)
@@ -1791,7 +2492,8 @@ local function BuildAHButton(ahf)
       if left then GameTooltip:AddLine(left .. " item" .. (left == 1 and "" or "s") .. " left to buy", 1, 1, 1) end
     end
     local n = #DockLists()
-    GameTooltip:AddLine(n .. " shopping list" .. (n == 1 and "" or "s"), 0.7, 0.7, 0.7)
+    GameTooltip:AddLine(n == 0 and "No shopping lists yet. Make one in the dock."
+      or (n .. " shopping list" .. (n == 1 and "" or "s")), 0.7, 0.7, 0.7)
     GameTooltip:AddLine(self.down and "|cffffd100Click|r to close the dock"
       or "|cffffd100Click|r to open the dock beside the auction house", 1, 1, 1)
     GameTooltip:Show()
@@ -1812,9 +2514,9 @@ UpdateButton = function()
   local ahf = _G.AuctionHouseFrame
   if not ahf then return end
   if not ahButton then BuildAHButton(ahf) end
-  -- shown while there's a list, open or not; pressed in while the dock is open
+  -- always shown, lists or no lists; pressed in while the dock is open
   local open = panel and panel:IsShown() and true or false
-  local show = open or (SD.IsEnabled() and #DockLists() > 0)
+  local show = open or SD.IsEnabled()
   ahButton:SetShown(show and true or false)
   if not show then return end
   ahButton:SetDown(open)
@@ -1864,6 +2566,147 @@ local function Follow(name, fresh)
 end
 
 ------------------------------------------------------------------------------------------------
+-- Lists made and changed in the dock. Auctionator keeps the list: the dock asks it to make one,
+-- add an item or drop one, with the calls its own Shopping tab makes. Its list events bring the
+-- change back through Follow; if they don't (the listener never registered) the dock calls Follow.
+
+local function Trim(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+
+local WAIT = "wait for the purchase or the rescan to finish first."
+local NO_AUCTIONATOR = "Auctionator keeps the shopping lists, and it isn't loaded."
+
+NewList = function(text)
+  if not Active() then return false end
+  local name = Trim(text)
+  if name == "" then return false end
+  if Busy() then
+    Print(WAIT)
+    return false
+  end
+  if FindRaw(name) then
+    Print("there's already a list called \"" .. name .. "\". Opened it.")
+    SelectList(name)
+    return true
+  end
+  local api = Auctionator and Auctionator.API and Auctionator.API.v1
+  if not (api and api.CreateShoppingList) then
+    Print(NO_AUCTIONATOR)
+    return false
+  end
+  Release()
+  local ok, err = pcall(api.CreateShoppingList, CALLER, name, {})
+  if not (ok and FindRaw(name)) then
+    Log("new list", ok and "Auctionator didn't make it" or err)
+    return false
+  end
+  local s = Store()
+  if s.active ~= name or not s.lists[name] then Follow(name, true) end
+  if panel then panel.scrolled, panel.offset = false, 0 end
+  Refresh()
+  UpdateButton()
+  return true
+end
+
+-- text: a shift-clicked link, an item ID or a name, with an optional amount on the end ("x20").
+-- pick: the type-ahead row chosen for it ({ id, name }); the text then only gives the amount.
+AddItem = function(text, pick)
+  local list = ActiveName()
+  if not (Active() and list) then return false end
+  local L = Track(list)
+  if L.craft then return false end
+  text = Trim(text)
+  if text == "" then return false end
+  if Busy() then
+    Print(WAIT)
+    return false
+  end
+  local qty
+  local body, n = text:match("^(.-)%s+x%s*(%d+)$")
+  if body and body ~= "" then
+    text, qty = body, tonumber(n)
+    if qty < 1 then qty = nil end
+  end
+  local id = tonumber(text:match("item:(%d+)")) or tonumber(text:match("^%d+$"))
+  local itemName
+  if pick then
+    id, itemName = pick.id, pick.name
+  elseif id then
+    itemName = text:match("%[(.-)%]") or ItemName(id)
+    if not itemName then
+      if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, id) end
+      Print("item " .. id .. " isn't loaded yet. Press Enter again in a moment, or type its name.")
+      return false
+    end
+  else
+    id = IdForName(text)
+    itemName = id and ItemName(id) or text
+  end
+  local key = itemName:lower()
+  if FindItem(key) then
+    Print(itemName .. " is already on this list.")
+    FocusItem(key)
+    return true
+  end
+  local api = Auctionator and Auctionator.API and Auctionator.API.v1
+  local lm = Auctionator and Auctionator.Shopping and Auctionator.Shopping.ListManager
+  if not (api and api.ConvertToSearchString and lm and lm.GetByName) then
+    Print(NO_AUCTIONATOR)
+    return false
+  end
+  local okS, str = pcall(api.ConvertToSearchString, CALLER,
+    { searchString = itemName, isExact = true, categoryKey = "", quantity = qty })
+  if not (okS and type(str) == "string") then str = '"' .. itemName .. '"' end
+  -- the name's ID goes in the index first, so the list's own read of the new item finds it
+  if id then
+    IdForName(itemName)
+    IndexName(itemName, id)
+  end
+  Release()
+  L.focus = key -- the dock goes to the new item
+  local ok, err = pcall(function() lm:GetByName(list):InsertItem(str) end)
+  if not ok then
+    Log("add item", err)
+    return false
+  end
+  if not L.items[key] then Follow(list, false) end
+  UpdateButton()
+  return true
+end
+
+RemoveItem = function(key)
+  local list = ActiveName()
+  if not (Active() and list and key) then return end
+  local L = Track(list)
+  if L.craft then return end
+  if Busy() then
+    Print(WAIT)
+    return
+  end
+  local raw = FindRaw(list)
+  local api = Auctionator and Auctionator.API and Auctionator.API.v1
+  if not (raw and api and api.DeleteShoppingListItem) then return end
+  -- every line of the list that is this item (the same item twice is one row here)
+  local drop, label = {}, nil
+  for _, str in ipairs(raw.items) do
+    local n = type(str) == "string" and ParseTerm(str)
+    if n and n:lower() == key then
+      drop[#drop + 1] = str
+      label = n
+    end
+  end
+  if #drop == 0 then return end
+  Release()
+  if L.focus == key then L.focus = nil end
+  for _, str in ipairs(drop) do
+    local ok, err = pcall(api.DeleteShoppingListItem, CALLER, list, str)
+    if not ok then Log("remove item", err) end
+  end
+  if L.items[key] then Follow(list, false) end
+  if not FindItem(key) then Print(label .. " taken off " .. list .. ".") end
+  UpdateButton()
+end
+
+------------------------------------------------------------------------------------------------
 -- The public API, for addons that make shopping lists (see README.md):
 --
 --   ShoppingDock.SetListPlan(listName, plan)
@@ -1871,6 +2714,8 @@ end
 --     { { id = itemID, name = "Linen Cloth", qty = 20, planned = 12345 }, ... } or a map
 --     { [itemID] = { qty = 20, planned = 12345 } }. planned is the total copper you expect
 --     those qty to cost. The dock shows spending against it instead of the price when listed.
+--     Optional, for buying by price: limit (copper each, offered in the price box) and budget
+--     (copper in all, the spend target offered with it).
 --
 --   ShoppingDock.ShowShoppingList(listName)  opens the dock on that list.
 
@@ -1898,7 +2743,8 @@ function SD.SetListPlan(listName, plan, source)
     id = tonumber(id)
     if not (id and type(e) == "table") then return end
     local name = type(e.name) == "string" and e.name or ItemName(id)
-    L.plan[id] = { qty = tonumber(e.qty), planned = tonumber(e.planned), name = name }
+    L.plan[id] = { qty = tonumber(e.qty), planned = tonumber(e.planned), name = name, limit = tonumber(e.limit),
+      budget = tonumber(e.budget) }
     IndexName(name, id)
     if name then
       local rec = L.items[name:lower()]
@@ -2119,6 +2965,17 @@ local function OnEvent(e, a, b)
     -- the AH's quote: a, b = unit price, total
     if state.phase == "price" then
       state.quote, state.unit = b, a
+      -- Bought by price: a quote over what the search counted under the limit means listings sold
+      -- in between and some of these now cost more. Count again, once; if it happens again the
+      -- dock says so on the item and leaves the choice to the player.
+      local over = state.limit and b and state.estimate and b > state.estimate + 0.5
+      if over and moved ~= state.key then
+        moved = state.key
+        Print("the listings changed since the search; counting again.")
+        Search()
+        return
+      end
+      state.over = over and (b - state.estimate) or nil
       state.phase = "ready"
       Refresh()
     end
