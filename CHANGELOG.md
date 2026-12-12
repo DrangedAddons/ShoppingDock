@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.2
+
+- The Buy button's price sits at its right edge, apart from the label: "Buy now" on the left, "~1g 79s 1c" on the right. Same for Buy 1 and Confirm.
+- Core `MINOR` 21.
+
 ## 0.11.1
 
 - **Items that don't stack were read wrong.** The auction house groups identical auctions into one row: 83 Wizard Oil at 77s 48c each. The dock read that row as one stack of 83 for 77s 48c in total. It now reads it as the game means it: a price each, and one purchase buys one.

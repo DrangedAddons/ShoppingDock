@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 20
+local MINOR = 21
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -1122,7 +1122,7 @@ Refresh = function()
     panel.summary:SetText(GREY .. "Press New to make a list here, then add items to it. Lists made in "
       .. "Auctionator's Shopping tab or by an addon (CraftRoute, CrateCost...) open here by themselves.|r")
     panel.item:SetText("") panel.itemInfo:SetText("") panel.icon:Hide()
-    panel.buy:Disable() panel.buy:SetText("Buy") panel.skip:Disable() panel.amount:Hide()
+    panel.buy:Disable() panel.buy:SetText("Buy") panel.buyPrice:SetText("") panel.skip:Disable() panel.amount:Hide()
     panel.limitRow:Hide()
     panel.addRow:Hide()
     panel.rescanItem:Disable() panel.rescanList:Disable() panel.rescanList:SetText("Rescan list")
@@ -1252,23 +1252,38 @@ Refresh = function()
       panel.itemInfo:SetText("")
     end
   end
-  -- the button
+  -- the button: label on the left, the price right-aligned when there is one
+  local function SetBuy(label, price)
+    local b, fs = panel.buy, panel.buy:GetFontString()
+    b:SetText(label)
+    if fs then
+      fs:ClearAllPoints()
+      if price then
+        fs:SetPoint("LEFT", b, "LEFT", 12, 0) fs:SetJustifyH("LEFT")
+        local font, size, flags = fs:GetFont()
+        if font then panel.buyPrice:SetFont(font, size, flags) end
+      else
+        fs:SetPoint("CENTER", b, "CENTER", 0, 0) fs:SetJustifyH("CENTER")
+      end
+    end
+    panel.buyPrice:SetText(price or "")
+  end
   if not x then
-    panel.buy:SetText(#items == 0 and "Buy" or "Done") panel.buy:Disable()
+    SetBuy(#items == 0 and "Buy" or "Done") panel.buy:Disable()
   elseif ph == "ready" and state.kind == "commodity" then
-    panel.buy:SetText("Confirm  " .. Money(state.quote)) panel.buy:Enable()
+    SetBuy("Confirm", Money(state.quote)) panel.buy:Enable()
   elseif ph == "ready" then
-    panel.buy:SetText("Buy " .. state.need .. "  " .. Money(state.quote)) panel.buy:Enable()
+    SetBuy("Buy " .. state.need, Money(state.quote)) panel.buy:Enable()
   elseif ph == "start" then
-    panel.buy:SetText("Buy now  ~" .. Money(state.estimate)) panel.buy:Enable()
+    SetBuy("Buy now", "~" .. Money(state.estimate)) panel.buy:Enable()
   elseif ph == "price" then
-    panel.buy:SetText("Ask again") panel.buy:Enable()
+    SetBuy("Ask again") panel.buy:Enable()
   elseif ph == "scan" then
-    panel.buy:SetText("Rescanning...") panel.buy:Disable()
+    SetBuy("Rescanning...") panel.buy:Disable()
   elseif atAH and (ph == "none" or ph == "idle" or ph == "search" or ph == "find") then
-    panel.buy:SetText("Search again") panel.buy:Enable()
+    SetBuy("Search again") panel.buy:Enable()
   else
-    panel.buy:SetText(atAH and "..." or "Buy") panel.buy:Disable()
+    SetBuy(atAH and "..." or "Buy") panel.buy:Disable()
   end
   panel.skip:SetEnabled(x ~= nil)
   panel.rescanItem:SetEnabled(atAH and x ~= nil and ph ~= "buying" and ph ~= "checking" and ph ~= "scan")
@@ -1995,6 +2010,9 @@ local function Build()
   -- Buy, amount, Skip
   p.buy = Button(p, "Buy", W - 152, 24, BuyClick)
   p.buy:SetPoint("TOPLEFT", p.below, "TOPLEFT", 16, -218)
+  p.buyPrice = p.buy:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  p.buyPrice:SetPoint("RIGHT", p.buy, "RIGHT", -12, 0)
+  p.buyPrice:SetJustifyH("RIGHT")
   p.amount = CreateFrame("EditBox", nil, p, "InputBoxTemplate")
   p.amount:SetSize(40, 22)
   p.amount:SetPoint("LEFT", p.buy, "RIGHT", 10, 0)
