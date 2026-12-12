@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.0
+
+- **Over-price warning.** Before a buy that costs 1.5 times what the list planned for one, or more, the dock asks first: "Silver Rod costs 4g each: 2.3 times the 1g 75s the list planned. Buy it anyway?" Buy anyway goes ahead, Cancel buys nothing.
+- The Buy button shows it before you click: `Buy 1 (2.3x)` in red.
+- Saying yes covers that item at that price or less for the session, so a run of separate auctions asks once. A dearer one asks again.
+- **Warn at** (bottom of the dock, between Delete list and Reset list) sets the multiplier. Empty or 0 turns it off. `/sdock warn 2` and `/sdock warn off` do the same.
+- Items bought by price (Buy all at or under) don't warn at or under the price you set.
+- The planned price is the list maker's plan, else the price when the dock first saw the list (Listed at).
+- Core `MINOR` 22.
+
 ## 0.11.2
 
 - The Buy button's price sits at its right edge, apart from the label: "Buy now" on the left, "~1g 79s 1c" on the right. Same for Buy 1 and Confirm.

@@ -10,6 +10,7 @@ A WoW Forever addon (interface 16001) that docks a panel to the auction house's 
 - **New** makes a shopping list right in the dock, and **Add item** puts an item on the list you're on. It searches as you type: the items Auctionator has prices for show under the box, and Enter or a click adds one. An item ID or a shift-click works too, with an amount on the end if you want one (`Wizard Oil x20`). Right-click a row of the plan to take an item off
 - an amount box to buy more or fewer than the list says, **Skip**, **Reset list** (bottom right: start the list over to buy it again and clear the rescan prices; the list and its expected prices stay) and **Delete list** (bottom left, with a trash icon: after asking, deletes the list from the dock and from Auctionator's shopping lists)
 - click the list name to pick any shopping list from a dropdown, grouped by the addon that made it; the dock opens on its own at the AH when the current list has things left to buy
+- **Over-price warning**: a buy that costs 1.5 times the planned price or more asks first, and the Buy button shows how far over in red. Set the multiplier in **Warn at** at the bottom of the dock (empty turns it off) or with `/sdock warn 2`
 - **Rescan item** searches the current item again; **Rescan list** searches every item still to buy and shows what each costs now on its row, with a "Now" total in the summary
 
 The lists are Auctionator's own saved shopping lists, so they show in its Shopping tab too. The dock changes one only when you ask it to: **New**, **Add item**, the right-click that takes an item off, and **Delete list**. It needs Auctionator.
@@ -26,6 +27,7 @@ Either way, only one dock ever runs. Every copy of `ShoppingDock.lua` carries a 
 
 - `/sdock` (or `/shoppingdock`): open or close the dock
 - `/sdock config`: settings (standalone only)
+- `/sdock warn 2`: the over-price warning's multiplier (`off` turns it off)
 
 ## API for addons that make shopping lists
 

@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 21
+local MINOR = 22
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -841,8 +841,75 @@ local function StartPending(x, kind)
   end)
 end
 
+-- Over-price warning: a buy that costs WarnAt() times what the list planned for one, or more,
+-- asks first. ShoppingDockDB.warnAt: nil = WARN_DEFAULT, 0 = off.
+local WARN_DEFAULT = 1.5
+local function WarnAt()
+  local v = Store().warnAt
+  if v == nil then return WARN_DEFAULT end
+  return v
+end
+
+-- How many times the planned price one of the current buy costs, when that's at or over the warn
+-- line: ratio, price each, planned each. Nil when under it, off, or there's no plan to go by.
+-- Bought by price, a price at or under the player's own limit doesn't warn: they chose it.
+local function OverBy(x)
+  local at = WarnAt()
+  if not (x and at and at > 0) then return nil end
+  local planned = Each(x)
+  if not planned or planned <= 0 then return nil end
+  local each
+  if state.phase == "ready" and state.kind == "item" and state.auction then
+    each = state.auction.buyout
+  elseif state.phase == "ready" and state.kind == "commodity" and state.quote and (state.need or 0) > 0 then
+    each = state.quote / state.need
+  elseif state.phase == "start" and state.estimate and (state.need or 0) > 0 then
+    each = state.estimate / state.need
+  end
+  if not each then return nil end
+  local limit = Limit(x)
+  if limit and each <= limit then return nil end
+  local r = each / planned
+  if r >= at then return r, each, planned end
+end
+
+-- "(2.3x)" in red after the Buy button's label, when over the warn line
+local function OverTag(x)
+  local r = OverBy(x)
+  return r and ("  " .. RED .. string.format("(%.1fx)", r) .. "|r") or ""
+end
+
+-- Buys the player said yes to over the warn line: price each per list and item, for this session.
+-- Another at that price or less doesn't ask again; a dearer one does.
+local overOK = {}
+local function OverKey(x) return tostring(ActiveName()) .. "\1" .. tostring(x.key) end
+
+local BuyClick
+
+-- Ask before a buy over the warn line. Yes runs BuyClick again from the popup's button, which
+-- is a click, so the game still allows the purchase.
+local function AskOver(x, r, each, planned)
+  local st = state
+  StaticPopupDialogs["SHOPPINGDOCK_OVER"] = {
+    text = tostring(x.name) .. " costs " .. Money(each) .. " each: " .. string.format("%.1f", r)
+      .. " times the " .. Money(planned) .. " the list planned.\n\nBuy it anyway?",
+    button1 = "Buy anyway",
+    button2 = CANCEL or "Cancel",
+    OnAccept = function()
+      if not Active() or state ~= st or state.phase ~= "ready" then
+        Print("the price changed while asking; check it and press Buy again.")
+        return
+      end
+      overOK[OverKey(x)] = each
+      BuyClick()
+    end,
+    timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
+  }
+  StaticPopup_Show("SHOPPINGDOCK_OVER")
+end
+
 -- The Buy button (a click: the game only buys from one).
-local function BuyClick()
+BuyClick = function()
   if not Active() then return end
   local x = Current()
   if not x then return end
@@ -853,6 +920,9 @@ local function BuyClick()
     local ok = AH.StartCommoditiesPurchase and pcall(AH.StartCommoditiesPurchase, state.id, state.need)
     if not ok and state.phase == "price" then state.phase = "start" end
     Refresh()
+  elseif ph == "ready" and (state.kind == "commodity" or state.auction) and OverBy(x)
+      and select(2, OverBy(x)) > (overOK[OverKey(x)] or 0) then
+    AskOver(x, OverBy(x))
   elseif ph == "ready" and state.kind == "commodity" then
     if GetMoney and state.quote and GetMoney() < state.quote then
       Print("not enough gold for that.")
@@ -1271,11 +1341,11 @@ Refresh = function()
   if not x then
     SetBuy(#items == 0 and "Buy" or "Done") panel.buy:Disable()
   elseif ph == "ready" and state.kind == "commodity" then
-    SetBuy("Confirm", Money(state.quote)) panel.buy:Enable()
+    SetBuy("Confirm" .. OverTag(x), Money(state.quote)) panel.buy:Enable()
   elseif ph == "ready" then
-    SetBuy("Buy " .. state.need, Money(state.quote)) panel.buy:Enable()
+    SetBuy("Buy " .. state.need .. OverTag(x), Money(state.quote)) panel.buy:Enable()
   elseif ph == "start" then
-    SetBuy("Buy now", "~" .. Money(state.estimate)) panel.buy:Enable()
+    SetBuy("Buy now" .. OverTag(x), "~" .. Money(state.estimate)) panel.buy:Enable()
   elseif ph == "price" then
     SetBuy("Ask again") panel.buy:Enable()
   elseif ph == "scan" then
@@ -2335,6 +2405,48 @@ local function Build()
   p.thumb:SetScript("OnHide", function(self) self:SetScript("OnUpdate", nil) end)
   p:EnableMouseWheel(true)
   p:SetScript("OnMouseWheel", Wheel)
+  -- Warn at (bottom middle): the over-price warning's multiplier
+  p.warn = CreateFrame("EditBox", nil, p, "InputBoxTemplate")
+  p.warn:SetSize(34, 20)
+  p.warn:SetPoint("BOTTOM", p, "BOTTOM", 14, 15)
+  p.warn:SetAutoFocus(false)
+  p.warn:SetMaxLetters(4)
+  p.warn:SetJustifyH("CENTER")
+  local warnLabel = p:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+  warnLabel:SetPoint("RIGHT", p.warn, "LEFT", -8, 0)
+  warnLabel:SetText("Warn at")
+  local warnX = p:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+  warnX:SetPoint("LEFT", p.warn, "RIGHT", 2, 0)
+  warnX:SetText("x")
+  p.ShowWarn = function()
+    local v = WarnAt()
+    p.warn:SetText(v > 0 and string.format("%g", v) or "")
+  end
+  p.warn:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+  p.warn:SetScript("OnEscapePressed", function(self) self.cancelled = true self:ClearFocus() end)
+  p.warn:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)
+  p.warn:SetScript("OnEditFocusLost", function(self)
+    local cancelled = self.cancelled
+    self.cancelled = nil
+    self:HighlightText(0, 0)
+    if not cancelled then
+      local text = (self:GetText() or ""):gsub("%s", ""):gsub("[xX]$", "")
+      local v = tonumber(text)
+      if text == "" or v == 0 then
+        Store().warnAt = 0
+      elseif v and v >= 1 then
+        Store().warnAt = v
+      else
+        Print("the warning needs a multiplier of 1 or more, like 1.5; empty or 0 turns it off.")
+      end
+    end
+    p.ShowWarn()
+    Refresh()
+  end)
+  p.ShowWarn()
+  Tip(p.warn, "Over-price warning", "Before a buy that costs this many times what the list planned for one, "
+    .. "or more, the dock asks first. Empty or 0 turns it off. Items bought by price don't warn at or "
+    .. "under the price you set.")
   -- Reset list (bottom right): start the list over, to buy it again
   local reset = Button(p, "Reset list", 120, 22, function()
     local name = ActiveName()
@@ -2528,6 +2640,30 @@ end
 
 -- The "Show shopping list dock" option: off hides the AH button and the dock, and stops the
 -- dock opening by itself. The minimap button and slash command still open it.
+-- The over-price warning's multiplier (/sdock warn 2): a number of 1 or more; "off" or 0 turns it off.
+function SD.SetWarnAt(v)
+  if not Active() then return false end
+  local text = tostring(v or ""):lower():gsub("%s", ""):gsub("x$", "")
+  local n = tonumber(text)
+  if text == "" then
+    local at = WarnAt()
+    Print(at > 0 and ("warns at " .. string.format("%g", at) .. "x the planned price. /sdock warn 2 changes it, "
+      .. "/sdock warn off turns it off.") or "the over-price warning is off. /sdock warn 1.5 turns it on.")
+    return true
+  elseif text == "off" or n == 0 then
+    Store().warnAt = 0
+    Print("over-price warning off.")
+  elseif n and n >= 1 then
+    Store().warnAt = n
+    Print("warns at " .. string.format("%g", n) .. "x the planned price.")
+  else
+    Print("the warning needs a multiplier of 1 or more, like 1.5.")
+    return false
+  end
+  if panel then panel.ShowWarn() Refresh() end
+  return true
+end
+
 function SD.SetEnabled(on)
   Store().enabled = on and true or false
   if not on and panel then panel:Hide() end
@@ -3008,7 +3144,10 @@ SlashCmdList.SHOPPINGDOCK = function(msg)
   local sd = _G.ShoppingDock
   if type(sd) ~= "table" then return end
   msg = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
-  if (msg == "config" or msg == "settings" or msg == "options") and sd.OpenSettings then
+  local warn = msg:match("^warn%s*(.*)$")
+  if warn and sd.SetWarnAt then
+    sd.SetWarnAt(warn)
+  elseif (msg == "config" or msg == "settings" or msg == "options") and sd.OpenSettings then
     sd.OpenSettings()
   else
     sd.Toggle()
