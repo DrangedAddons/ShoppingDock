@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 22
+local MINOR = 23
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -482,6 +482,7 @@ local function CancelQuote()
 end
 
 local Refresh, UpdateButton, ForgetList, ResetList, NewList, AddItem, RemoveItem
+local LinkList -- sharing a list in chat, near the end
 
 local function SendQuery()
   if state.phase == "find" then
@@ -1646,6 +1647,10 @@ local function BuildMenu()
     row.text:SetWordWrap(false)
     row:SetScript("OnClick", function(self)
       if not self.name then return end
+      if IsShiftKeyDown() then
+        LinkList(self.name)
+        return
+      end
       catcher:Hide()
       SelectList(self.name)
     end)
@@ -1928,8 +1933,15 @@ local function Build()
   local arrow = p.pick:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
   arrow:SetPoint("RIGHT", -5, 0)
   arrow:SetText("v")
-  p.pick:SetScript("OnClick", function(self) ToggleMenu(self) end)
-  Tip(p.pick, "Shopping lists", "Click to pick which Auctionator shopping list the dock works through.")
+  p.pick:SetScript("OnClick", function(self)
+    if IsShiftKeyDown() then
+      LinkList(ActiveName())
+      return
+    end
+    ToggleMenu(self)
+  end)
+  Tip(p.pick, "Shopping lists", "Click to pick which Auctionator shopping list the dock works through.\n"
+    .. "Shift-click to link the list in chat.")
   -- New: a list made here. The picker turns into a box for its name: Enter makes the list, Esc or
   -- New again backs out.
   p.nameBox = CreateFrame("EditBox", nil, p, "InputBoxTemplate")
@@ -2986,12 +2998,546 @@ local function WatchLists()
   listListener.on = pcall(Auctionator.EventBus.Register, Auctionator.EventBus, listListener, names)
 end
 
+------------------------------------------------------------------------------------------------
+-- Sharing a list in chat. Shift-click a list name and "[ShoppingDock: Raid Consumables]" goes
+-- into the chat box as plain text: the server won't carry an addon's own link. Every dock that
+-- sees that text in chat turns it into a link. Hovering the link asks the list's owner for the
+-- list by hidden addon whisper and shows it in a tooltip; clicking it opens a window with Add to
+-- my lists. Players without a dock just see the text.
+-- Addon messages (prefix "ShoppingDock", by whisper):
+--   Q <rid> <name>             asks for a list
+--   D <rid> <i> <n> <part>     answers, in n parts
+--   N <rid>                    no such list
+-- The list itself: records split by "~", fields by "^", free text escaped with Enc.
+
+local SetupShare, OnShareMessage
+-- a function, not a do block: the main chunk is near Lua's 200-locals limit
+local function ShareSection()
+  local SHARE_PREFIX = "ShoppingDock"
+  local SHARE_TAG = "[ShoppingDock: "
+  local SHARE_LINK = "addon:ShoppingDock:"
+  local SHARE_SOURCE = "Shared lists"
+  local SHARE_WAIT = 6 -- seconds to wait for the owner's answer, from the last part heard
+  local SHARE_KEEP = 120 -- seconds a fetched list is kept before hovering asks again
+  local SHARE_CHUNK = 220 -- bytes of list per addon message (255 with the header)
+  local SHARE_ROWS = 25 -- rows shown in the tooltip and the window
+
+  local function Secret(v) return issecretvalue and issecretvalue(v) or false end
+  local function Enc(s)
+    return (tostring(s or ""):gsub("[%%%^~:|%]\t\n\r]", function(c) return string.format("%%%02X", c:byte()) end))
+  end
+  local function Dec(s) return (tostring(s or ""):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)) end
+
+  local function Short(n) return (tostring(n or ""):match("^[^-]+")) end
+  local function IsMe(n)
+    if type(n) ~= "string" then return false end
+    local me = UnitName("player")
+    if not n:find("-", 1, true) then return n == me end
+    local realm = GetNormalizedRealmName and GetNormalizedRealmName()
+    return Short(n) == me and (not realm or n:match("-(.+)$") == realm)
+  end
+  -- the sender of an addon message against the owner named in chat (either may lack the realm)
+  local function SamePlayer(a, b)
+    if a == b then return true end
+    local ra, rb = a:match("-(.+)$"), b:match("-(.+)$")
+    return Short(a) == Short(b) and (not ra or not rb or ra == rb)
+  end
+
+  local function ItemIcon(id)
+    local t = id and C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(id)
+    return t and ("|T" .. t .. ":14:14|t ") or ""
+  end
+
+  -- The list as text: the Auctionator search strings, each item with its amount and price each,
+  -- or for a craft list the craft and its reagents.
+  local function SharePayload(name)
+    local raw = FindRaw(name)
+    local items, L = Items(name)
+    if not (raw and items) then return nil end
+    local out = { "V^1", "L^" .. Enc(name) }
+    local function Row(...)
+      local f = { ... }
+      for i = 1, select("#", ...) do f[i] = f[i] == nil and "" or tostring(f[i]) end
+      out[#out + 1] = table.concat(f, "^")
+    end
+    local function Copper(v) return v and math.floor(v + 0.5) or nil end
+    if L.craft then
+      local c = L.craft
+      Row("C", c.id, Enc(c.icon), c.makes, c.count, Copper(c.sell), Enc(c.name))
+      for _, r in ipairs(c.reagents) do Row("R", r.id, r.per, Copper(r.price), r.vendor and 1 or nil, Enc(r.name)) end
+    else
+      for _, str in ipairs(raw.items) do
+        if type(str) == "string" then Row("S", Enc(str)) end
+      end
+      for _, x in ipairs(items) do Row("I", x.rec.id, Want(x), Copper(Each(x)), Enc(x.name)) end
+    end
+    return table.concat(out, "~")
+  end
+
+  local function ParsePayload(text)
+    local d = { strs = {}, items = {} }
+    for line in text:gmatch("[^~]+") do
+      local f = {}
+      for v in (line .. "^"):gmatch("([^%^]*)%^") do f[#f + 1] = v end
+      local k = f[1]
+      if k == "L" then
+        d.name = Dec(f[2])
+      elseif k == "S" then
+        d.strs[#d.strs + 1] = Dec(f[2])
+      elseif k == "I" then
+        d.items[#d.items + 1] = { id = tonumber(f[2]), qty = tonumber(f[3]) or 1, each = tonumber(f[4]), name = Dec(f[5]) }
+      elseif k == "C" then
+        local icon, nm = Dec(f[3]), Dec(f[7])
+        d.craft = { id = tonumber(f[2]), icon = tonumber(icon) or (icon ~= "" and icon or nil),
+          makes = tonumber(f[4]) or 1, count = tonumber(f[5]) or 1, sell = tonumber(f[6]),
+          name = nm ~= "" and nm or nil, reagents = {} }
+      elseif k == "R" and d.craft then
+        local nm = Dec(f[6])
+        d.craft.reagents[#d.craft.reagents + 1] = { id = tonumber(f[2]), per = tonumber(f[3]), price = tonumber(f[4]),
+          vendor = f[5] == "1" or nil, name = nm ~= "" and nm or nil }
+      end
+    end
+    if not d.name or d.name == "" then return nil end
+    if d.craft then
+      for _, r in ipairs(d.craft.reagents) do
+        if r.id and r.per then
+          d.items[#d.items + 1] = { id = r.id, qty = r.per * d.craft.count, each = r.price,
+            name = r.name or ItemName(r.id) or ("item " .. r.id), vendor = r.vendor }
+        end
+      end
+    end
+    return d
+  end
+
+  -- Outgoing addon messages, paced under the game's allowance (a burst of about 10, then 1 a second).
+  local outQ, pumping = {}, false
+  local tokens, filled = 8, 0 -- a burst of 8, refilled at one a second
+  local function Pump()
+    pumping = false
+    local m = outQ[1]
+    if not m then return end
+    local now = GetTime()
+    tokens, filled = math.min(8, tokens + (now - filled)), now
+    if tokens >= 1 then
+      local ok, r = pcall(C_ChatInfo.SendAddonMessage, SHARE_PREFIX, m.text, "WHISPER", m.to)
+      if ok and r ~= false and (type(r) ~= "number" or r == 0) then
+        table.remove(outQ, 1)
+        tokens = tokens - 1
+        if outQ[1] then
+          pumping = true
+          C_Timer.After(tokens >= 1 and 0.05 or 1, Pump)
+        end
+        return
+      end
+      m.tries = (m.tries or 0) + 1
+      if m.tries > 5 then table.remove(outQ, 1) end
+    end
+    if outQ[1] then
+      pumping = true
+      C_Timer.After(1.1, Pump)
+    end
+  end
+  local function Send(to, text)
+    if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return end
+    outQ[#outQ + 1] = { to = to, text = text }
+    if not pumping then Pump() end
+  end
+
+  -- Someone asked for one of your lists.
+  local answered = {}
+  local function Answer(sender, rid, name)
+    local key = sender .. "\1" .. name
+    if answered[key] and GetTime() - answered[key] < 3 then return end -- hovering on and off
+    answered[key] = GetTime()
+    local payload = SharePayload(name)
+    if not payload then
+      Send(sender, "N\t" .. rid)
+      return
+    end
+    local parts, i = {}, 1
+    while i <= #payload do
+      local j = math.min(#payload, i + SHARE_CHUNK - 1)
+      -- don't cut a UTF-8 character in two
+      while j < #payload and j > i do
+        local b = payload:byte(j + 1)
+        if b >= 0x80 and b < 0xC0 then j = j - 1 else break end
+      end
+      parts[#parts + 1] = payload:sub(i, j)
+      i = j + 1
+    end
+    for k, part in ipairs(parts) do Send(sender, "D\t" .. rid .. "\t" .. k .. "\t" .. #parts .. "\t" .. part) end
+  end
+
+  -- Lists asked for: [owner \1 name] = { owner, name, state = asking | ok | none | offline, data,
+  -- t, rid, parts, n, open (clicked: the window shows it) }
+  local shared = {}
+  local hover -- { frame, key }: the link the mouse is on
+  local sharedWin
+  local FillShared -- below, with its window
+
+  local function ShowTip(e, frame)
+    GameTooltip:SetOwner(frame, "ANCHOR_CURSOR")
+    GameTooltip:ClearLines()
+    GameTooltip:AddLine("Shopping list: " .. e.name, 1, 0.82, 0)
+    GameTooltip:AddLine("from " .. Short(e.owner), 0.6, 0.6, 0.6)
+    if e.state == "asking" then
+      GameTooltip:AddLine("Asking " .. Short(e.owner) .. " for the list...", 0.6, 0.6, 0.6)
+    elseif e.state == "offline" then
+      GameTooltip:AddLine(Short(e.owner) .. " didn't answer: offline, or without ShoppingDock.", 1, 0.4, 0.4, true)
+    elseif e.state == "none" then
+      GameTooltip:AddLine(Short(e.owner) .. " doesn't have this list any more.", 1, 0.4, 0.4, true)
+    else
+      local d = e.data
+      if d.craft then
+        GameTooltip:AddDoubleLine(ItemIcon(d.craft.id) .. (d.craft.name or "Craft"), "Crafts x" .. d.craft.count,
+          1, 1, 1, 1, 0.82, 0)
+      end
+      local total = 0
+      for i, it in ipairs(d.items) do
+        if i <= SHARE_ROWS then
+          GameTooltip:AddDoubleLine(ItemIcon(it.id) .. it.name .. " x" .. it.qty .. (it.vendor and GREY .. " (vendor)|r" or ""),
+            it.each and Money(it.each * it.qty) or "?", 1, 1, 1, 1, 1, 1)
+        end
+        total = total + (it.each or 0) * it.qty
+      end
+      if #d.items > SHARE_ROWS then GameTooltip:AddLine("+" .. (#d.items - SHARE_ROWS) .. " more", 0.6, 0.6, 0.6) end
+      if #d.items == 0 then GameTooltip:AddLine("The list is empty.", 0.6, 0.6, 0.6) end
+      GameTooltip:AddDoubleLine("Total", Money(total), 1, 0.82, 0, 1, 1, 1)
+      GameTooltip:AddLine("Click to open it and add it to your lists.", 0.6, 0.6, 0.6)
+    end
+    GameTooltip:Show()
+  end
+
+  -- an answer came, or none did
+  local function Updated(e)
+    local key = e.owner .. "\1" .. e.name
+    if hover and hover.key == key and shared[key] == e then pcall(ShowTip, e, hover.frame) end
+    if e.open and sharedWin and sharedWin:IsShown() and sharedWin.key == key then FillShared(e) end
+  end
+
+  local function Fetch(owner, name)
+    local key = owner .. "\1" .. name
+    local e = shared[key]
+    local now = GetTime()
+    if e and ((e.state == "asking" and now - e.t < SHARE_WAIT) or (e.state == "ok" and now - e.t < SHARE_KEEP)) then
+      return e, key
+    end
+    if IsMe(owner) then
+      local payload = SharePayload(name)
+      local data = payload and ParsePayload(payload)
+      e = { owner = owner, name = name, t = now, state = data and "ok" or "none", data = data }
+      shared[key] = e
+      return e, key
+    end
+    local old = e
+    e = { owner = owner, name = name, t = now, state = "asking", rid = tostring(math.random(100000, 999999)), parts = {},
+      data = old and old.data }
+    shared[key] = e
+    Send(owner, "Q\t" .. e.rid .. "\t" .. name)
+    -- gives up SHARE_WAIT seconds after the last thing heard: a long list comes in many parts
+    local function Expire()
+      if shared[key] ~= e or e.state ~= "asking" then return end
+      local left = SHARE_WAIT - (GetTime() - e.t)
+      if left > 0.01 then
+        C_Timer.After(left, Expire)
+        return
+      end
+      e.state = "offline"
+      Updated(e)
+    end
+    C_Timer.After(SHARE_WAIT, Expire)
+    return e, key
+  end
+
+  OnShareMessage = function(prefix, text, sender)
+    if Secret(prefix) or prefix ~= SHARE_PREFIX then return end
+    if Secret(text) or Secret(sender) or type(text) ~= "string" or type(sender) ~= "string" then return end
+    local kind = text:sub(1, 1)
+    if kind == "Q" then
+      local rid, name = text:match("^Q\t(%d+)\t(.+)$")
+      if rid then Answer(sender, rid, name) end
+      return
+    end
+    local rid = text:match("^[DN]\t(%d+)")
+    if not rid then return end
+    for _, e in pairs(shared) do
+      if e.state == "asking" and e.rid == rid and SamePlayer(sender, e.owner) then
+        if kind == "N" then
+          e.state = "none"
+          Updated(e)
+          return
+        end
+        local k, n, part = text:match("^D\t%d+\t(%d+)\t(%d+)\t(.*)$")
+        k, n = tonumber(k), tonumber(n)
+        if not (k and n and n > 0 and k <= n) then return end
+        e.parts[k], e.n, e.t = part, n, GetTime()
+        for i = 1, n do
+          if not e.parts[i] then return end
+        end
+        e.data = ParsePayload(table.concat(e.parts, "", 1, n))
+        e.state, e.t, e.parts = e.data and "ok" or "none", GetTime(), nil
+        Updated(e)
+        return
+      end
+    end
+  end
+
+  local function ParseLink(link)
+    if type(link) ~= "string" or Secret(link) then return nil end
+    local owner, name = link:match("^" .. SHARE_LINK .. "([^:]+):(.+)$")
+    if owner then return owner, Dec(name) end
+  end
+
+  -- Add the list in the window to your own lists. A name you already have gets the sender's name on.
+  local function AddShared(e)
+    local d = e and e.data
+    if not d then return end
+    if Busy() then
+      Print(WAIT)
+      return
+    end
+    local name, n = d.name, 2
+    if FindRaw(name) then name = d.name .. " (" .. Short(e.owner) .. ")" end
+    while FindRaw(name) do
+      name = d.name .. " (" .. Short(e.owner) .. " " .. n .. ")"
+      n = n + 1
+    end
+    local ok
+    if d.craft then
+      ok = SD.SetCraftList(name, d.craft, SHARE_SOURCE)
+    else
+      local api = Auctionator and Auctionator.API and Auctionator.API.v1
+      if not (api and api.CreateShoppingList) then
+        Print(NO_AUCTIONATOR)
+        return
+      end
+      ok = pcall(api.CreateShoppingList, CALLER, name, d.strs) and FindRaw(name) ~= nil
+      if ok then
+        local plan = {}
+        for _, it in ipairs(d.items) do
+          if it.id and it.each then plan[#plan + 1] = { id = it.id, name = it.name, qty = it.qty, planned = it.each * it.qty } end
+        end
+        SD.SetListPlan(name, plan, SHARE_SOURCE)
+      end
+    end
+    if not ok then
+      Print("couldn't add the list.")
+      return
+    end
+    Store().active = name
+    Track(name).forgotten = nil
+    Print("added \"" .. name .. "\" to your shopping lists" .. (atAH and "." or "; the dock opens on it at the auction house."))
+    if atAH and SD.IsEnabled() then ShowDock() end
+    if panel and panel:IsShown() then Refresh() end
+    UpdateButton()
+    if sharedWin then sharedWin:Hide() end
+  end
+
+  local function BuildShared()
+    local f = CreateFrame("Frame", "ShoppingDockSharedList", UIParent, "BackdropTemplate")
+    f:SetSize(340, 200)
+    f:SetPoint("CENTER", 0, 80)
+    f:SetFrameStrata("DIALOG")
+    f:SetClampedToScreen(true)
+    f:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
+    f:SetBackdropColor(0.06, 0.06, 0.07, 0.97)
+    f:SetBackdropBorderColor(0.25, 0.25, 0.28, 1)
+    f:EnableMouse(true)
+    f:SetMovable(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    f.title:SetPoint("TOPLEFT", 16, -14)
+    f.title:SetPoint("RIGHT", -34, 0)
+    f.title:SetJustifyH("LEFT")
+    f.title:SetWordWrap(false)
+    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", -4, -4)
+    close:SetScript("OnClick", function() f:Hide() end)
+    f.from = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    f.from:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -4)
+    f.left = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    f.left:SetPoint("TOPLEFT", f.from, "BOTTOMLEFT", 0, -12)
+    f.left:SetPoint("RIGHT", -110, 0)
+    f.left:SetJustifyH("LEFT")
+    f.left:SetSpacing(4)
+    f.right = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    f.right:SetPoint("TOPRIGHT", -16, -60)
+    f.right:SetJustifyH("RIGHT")
+    f.right:SetSpacing(4)
+    f.add = Button(f, "Add to my lists", 140, 22, function() AddShared(shared[f.key]) end)
+    f.add:SetPoint("BOTTOMRIGHT", -14, 12)
+    local cancel = Button(f, CLOSE or "Close", 90, 22, function() f:Hide() end)
+    cancel:SetPoint("BOTTOMLEFT", 14, 12)
+    tinsert(UISpecialFrames, "ShoppingDockSharedList") -- Esc closes it
+    f:Hide()
+    sharedWin = f
+  end
+
+  FillShared = function(e)
+    local f = sharedWin
+    f.key = e.owner .. "\1" .. e.name
+    f.title:SetText(e.name)
+    f.from:SetText(GREY .. "Shopping list from " .. Short(e.owner) .. "|r")
+    local left, right = {}, {}
+    if e.state ~= "ok" then
+      left[1] = e.state == "asking" and (GREY .. "Asking " .. Short(e.owner) .. " for the list...|r")
+        or e.state == "none" and (RED .. Short(e.owner) .. " doesn't have this list any more.|r")
+        or (RED .. Short(e.owner) .. " didn't answer: offline, or without ShoppingDock.|r")
+      right[1] = ""
+    else
+      local d = e.data
+      if d.craft then
+        left[#left + 1] = ItemIcon(d.craft.id) .. GOLD .. (d.craft.name or "Craft") .. "|r"
+        right[#right + 1] = GOLD .. "Crafts x" .. d.craft.count .. "|r"
+      end
+      local total = 0
+      for i, it in ipairs(d.items) do
+        if i <= SHARE_ROWS then
+          left[#left + 1] = ItemIcon(it.id) .. it.name .. " x" .. it.qty .. (it.vendor and GREY .. " (vendor)|r" or "")
+          right[#right + 1] = it.each and Money(it.each * it.qty) or "?"
+        end
+        total = total + (it.each or 0) * it.qty
+      end
+      if #d.items > SHARE_ROWS then
+        left[#left + 1] = GREY .. "+" .. (#d.items - SHARE_ROWS) .. " more|r"
+        right[#right + 1] = ""
+      end
+      left[#left + 1] = GOLD .. "Total|r"
+      right[#right + 1] = Money(total)
+    end
+    f.left:SetText(table.concat(left, "\n"))
+    f.right:SetText(table.concat(right, "\n"))
+    f.right:ClearAllPoints()
+    f.right:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, 0)
+    f.right:SetPoint("TOP", f.left, "TOP", 0, 0)
+    f.add:SetEnabled(e.state == "ok")
+    f:SetHeight(math.max(140, f.left:GetStringHeight() + 120))
+    f:Show()
+  end
+
+  local function OpenShared(owner, name)
+    if not sharedWin then BuildShared() end
+    local e = Fetch(owner, name)
+    e.open = true
+    FillShared(e)
+  end
+
+  -- Shift-click on a list name: the chat tag goes in the chat box.
+  LinkList = function(name)
+    if type(name) ~= "string" or name == "" then return end
+    if name:find("[%]|]") then
+      Print("a list name with ] or | in it can't go in chat.")
+      return
+    end
+    local text = SHARE_TAG .. name .. "]"
+    local util = ChatFrameUtil
+    if util and util.InsertLink and util.InsertLink(text) then return end
+    if ChatEdit_InsertLink and ChatEdit_InsertLink(text) then return end
+    if util and util.OpenChat then
+      util.OpenChat(text)
+    elseif ChatFrame_OpenChat then
+      ChatFrame_OpenChat(text)
+    end
+  end
+
+  local CHAT_EVENTS = { "CHAT_MSG_SAY", "CHAT_MSG_YELL", "CHAT_MSG_EMOTE", "CHAT_MSG_GUILD", "CHAT_MSG_OFFICER",
+    "CHAT_MSG_PARTY", "CHAT_MSG_PARTY_LEADER", "CHAT_MSG_RAID", "CHAT_MSG_RAID_LEADER", "CHAT_MSG_RAID_WARNING",
+    "CHAT_MSG_INSTANCE_CHAT", "CHAT_MSG_INSTANCE_CHAT_LEADER", "CHAT_MSG_WHISPER", "CHAT_MSG_WHISPER_INFORM",
+    "CHAT_MSG_CHANNEL" }
+
+  -- the tag in a chat line -> a link to the list on its owner
+  local function ChatFilter(_, event, msg, author, ...)
+    if not Active() or Secret(msg) or Secret(author) or type(msg) ~= "string" or not msg:find(SHARE_TAG, 1, true) then
+      return false
+    end
+    local owner = event == "CHAT_MSG_WHISPER_INFORM" and UnitName("player") or author
+    if type(owner) ~= "string" or owner == "" then return false end
+    local out = msg:gsub("%[ShoppingDock: ([^%]|]+)%]", function(name)
+      return "|cff66ccff|H" .. SHARE_LINK .. owner .. ":" .. Enc(name) .. "|h[Shopping list: " .. name .. "]|h|r"
+    end)
+    return false, out, author, ...
+  end
+
+  -- "No player named X is currently playing." for a list asked for: out of chat, and the owner offline
+  local function SystemFilter(_, _, msg, ...)
+    if not Active() or Secret(msg) or type(msg) ~= "string" or not ERR_CHAT_PLAYER_NOT_FOUND_S then return false end
+    for _, e in pairs(shared) do
+      if e.state == "asking" and (msg == ERR_CHAT_PLAYER_NOT_FOUND_S:format(e.owner)
+          or msg == ERR_CHAT_PLAYER_NOT_FOUND_S:format(Short(e.owner))) then
+        e.state = "offline"
+        Updated(e)
+        return true
+      end
+    end
+    return false
+  end
+
+  local chatHooked = {}
+  local function HookChatFrames()
+    local names = CHAT_FRAMES or {}
+    if #names == 0 then
+      for i = 1, NUM_CHAT_WINDOWS or 10 do names[#names + 1] = "ChatFrame" .. i end
+    end
+    for _, n in ipairs(names) do
+      local cf = _G[n]
+      if cf and cf.HookScript and not chatHooked[cf] then
+        chatHooked[cf] = true
+        cf:HookScript("OnHyperlinkEnter", function(self, link)
+          if not Active() then return end
+          local owner, name = ParseLink(link)
+          if not owner then return end
+          local e, key = Fetch(owner, name)
+          hover = { frame = self, key = key }
+          local ok, err = pcall(ShowTip, e, self)
+          if not ok then Log("list link", err) end
+        end)
+        cf:HookScript("OnHyperlinkLeave", function()
+          if hover then
+            hover = nil
+            GameTooltip:Hide()
+          end
+        end)
+      end
+    end
+  end
+
+  local shareReady = false
+  SetupShare = function()
+    if shareReady then return end
+    shareReady = true
+    if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then pcall(C_ChatInfo.RegisterAddonMessagePrefix, SHARE_PREFIX) end
+    local addFilter = (ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter) or ChatFrame_AddMessageEventFilter
+    if addFilter then
+      for _, e in ipairs(CHAT_EVENTS) do pcall(addFilter, e, ChatFilter) end
+      pcall(addFilter, "CHAT_MSG_SYSTEM", SystemFilter)
+    end
+    HookChatFrames()
+    if hooksecurefunc and FCF_OpenTemporaryWindow then hooksecurefunc("FCF_OpenTemporaryWindow", HookChatFrames) end
+    local function OnLink(link)
+      if not Active() then return end
+      local owner, name = ParseLink(link)
+      if not owner then return end
+      local ok, err = pcall(OpenShared, owner, name)
+      if not ok then Log("list link", err) end
+    end
+    if EventRegistry and EventRegistry.RegisterCallback then
+      EventRegistry:RegisterCallback("SetItemRef", function(_, link) OnLink(link) end)
+    elseif hooksecurefunc and SetItemRef then
+      hooksecurefunc("SetItemRef", OnLink)
+    end
+  end
+end
+ShareSection()
+
 local HookAH -- below, with the AH events
 
 local function Init()
   if not Active() then return end
   WatchLists()
   HookAH()
+  SetupShare()
   -- progress for lists Auctionator no longer has goes
   local s = Store()
   for name in pairs(s.lists) do
@@ -3011,7 +3557,7 @@ for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "AUCTION_HOUS
   "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_SEARCH_RESULTS_ADDED",
   "ITEM_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE",
   "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_PURCHASE_COMPLETED",
-  "AUCTION_HOUSE_SHOW_ERROR", "CHAT_MSG_SYSTEM" }) do
+  "AUCTION_HOUSE_SHOW_ERROR", "CHAT_MSG_SYSTEM", "CHAT_MSG_ADDON" }) do
   if not (C_EventUtils and C_EventUtils.IsEventValid) or C_EventUtils.IsEventValid(e) then
     pcall(ev.RegisterEvent, ev, e)
   end
@@ -3044,8 +3590,11 @@ HookAH = function()
   ahf:HookScript("OnHide", function() ahOpened = false end)
 end
 
-local function OnEvent(e, a, b)
-  if e == "PLAYER_LOGIN" then
+local function OnEvent(e, a, b, c, d)
+  if e == "CHAT_MSG_ADDON" then
+    OnShareMessage(a, b, d)
+    return
+  elseif e == "PLAYER_LOGIN" then
     Init()
     return
   elseif e == "ADDON_LOADED" then
@@ -3122,9 +3671,9 @@ local function OnEvent(e, a, b)
   end
 end
 
-ev:SetScript("OnEvent", function(_, e, a, b)
+ev:SetScript("OnEvent", function(_, e, a, b, c, d)
   if not Active() then return end
-  local ok, err = pcall(OnEvent, e, a, b)
+  local ok, err = pcall(OnEvent, e, a, b, c, d)
   if not ok then Log(e, err) end
 end)
 

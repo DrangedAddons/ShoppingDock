@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0
+
+- **Share a list in chat.** Shift-click the list name at the top of the dock, or a list in its dropdown, and `[ShoppingDock: Raid Consumables]` goes into your chat box.
+- Anyone with ShoppingDock (standalone, or inside CrateCost or CraftRoute) sees it as a blue **[Shopping list: Raid Consumables]** link.
+- **Hover** the link: a tooltip with the list, each item's amount and expected price, and the total. The dock asks you for the list by a hidden addon whisper, so you need to be online.
+- **Click** the link: a window with the same list and **Add to my lists**. It goes into Auctionator's shopping lists with your expected prices, under "Shared lists" in the dock's picker. A name they already have gets yours added: `Raid Consumables (Alice)`.
+- A craft list comes over as a craft list, with the crafts count. What they have is counted from their own bags and bank.
+- Players without the dock see the plain text.
+- Core `MINOR` 23.
+
 ## 0.12.0
 
 - **Over-price warning.** Before a buy that costs 1.5 times what the list planned for one, or more, the dock asks first: "Silver Rod costs 4g each: 2.3 times the 1g 75s the list planned. Buy it anyway?" Buy anyway goes ahead, Cancel buys nothing.
