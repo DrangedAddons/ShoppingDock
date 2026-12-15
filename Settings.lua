@@ -34,7 +34,7 @@ end
 local win
 
 local function Build()
-    win = UI.Window({ name = "ShoppingDockSettings", title = "ShoppingDock", width = 440, height = 300 })
+    win = UI.Window({ name = "ShoppingDockSettings", title = "ShoppingDock", width = 440, height = 360 })
     local body = win.body
 
     local dock = UI.Check(body, "Show shopping list dock",
@@ -60,6 +60,51 @@ local function Build()
         return out
     end, function() return NS.db.theme or "auto" end, function(v) NS.SetLook(v) end)
     look:SetPoint("TOPLEFT", 0, -118)
+
+    -- the colour shared lists' links show in chat
+    local linkLabel = UI.Text(body, "Shared list link colour", "GameFontNormalSmall")
+    linkLabel:SetPoint("TOPLEFT", 4, -160)
+    local preview = UI.Text(body, "", "GameFontHighlight")
+    -- the swatch edits this table in place: the saved colour, or a stand-in showing the default
+    -- that only gets saved once a colour is picked
+    local standIn = { stale = true }
+    local function LinkColor()
+        local c = DB().linkColor
+        if type(c) == "table" then return c end
+        if standIn.stale then
+            local r, g, b = 1, 0.8, 0
+            if SD() and SD().LinkColor then r, g, b = SD().LinkColor() end
+            standIn.r, standIn.g, standIn.b, standIn.stale = r, g, b, false
+        end
+        return standIn
+    end
+    local function ShowPreview()
+        local c = LinkColor()
+        preview:SetText("[Shopping list: Raid Consumables]")
+        preview:SetTextColor(c.r, c.g, c.b)
+    end
+    local swatch = UI.Swatch(body, LinkColor, function()
+        if type(DB().linkColor) ~= "table" then
+            DB().linkColor = { r = standIn.r, g = standIn.g, b = standIn.b }
+        else
+            DB().linkColor.a = nil
+        end
+        ShowPreview()
+    end)
+    swatch:SetPoint("TOPLEFT", 4, -176)
+    local reset = UI.Button(body, "Default", 80, 22, function()
+        if SD() and SD().SetLinkColor then SD().SetLinkColor(nil) else DB().linkColor = nil end
+        standIn.stale = true
+        swatch:Refresh()
+        ShowPreview()
+    end)
+    reset:SetPoint("LEFT", swatch, "RIGHT", 8, 0)
+    preview:SetPoint("LEFT", reset, "RIGHT", 12, 0)
+    swatch:Refresh()
+    ShowPreview()
+    local linkNote = UI.Text(body, "New chat lines use it; lines already in chat keep theirs.", "GameFontHighlightSmall")
+    linkNote:SetPoint("TOPLEFT", swatch, "BOTTOMLEFT", 0, -4)
+    linkNote:SetTextColor(0.7, 0.7, 0.7)
 
     local open = UI.Button(body, "Open the dock", 160, 24, function()
         if SD() then SD().Show() end

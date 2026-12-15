@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 25
+local MINOR = 26
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -2697,6 +2697,24 @@ function SD.SetWarnAt(v)
   return true
 end
 
+-- Shared lists' chat link colour: ShoppingDockDB.linkColor = { r, g, b } (0-1), nil for the
+-- default, the system message yellow a little toward orange. Read as each chat line comes in.
+local LINK_DEFAULT = { r = 1, g = 0.8, b = 0 }
+function SD.LinkColor()
+  local c = Store().linkColor
+  if type(c) == "table" and tonumber(c.r) and tonumber(c.g) and tonumber(c.b) then
+    return math.max(0, math.min(1, c.r)), math.max(0, math.min(1, c.g)), math.max(0, math.min(1, c.b))
+  end
+  return LINK_DEFAULT.r, LINK_DEFAULT.g, LINK_DEFAULT.b
+end
+function SD.SetLinkColor(r, g, b)
+  if r == nil then
+    Store().linkColor = nil
+  else
+    Store().linkColor = { r = tonumber(r) or 1, g = tonumber(g) or 1, b = tonumber(b) or 1 }
+  end
+end
+
 function SD.SetEnabled(on)
   Store().enabled = on and true or false
   if not on and panel then panel:Hide() end
@@ -3303,6 +3321,12 @@ local function ShareSection()
     end
   end
 
+  -- the chat link's colour as "ffrrggbb": the player's pick (settings), else amber
+  local function LinkHex()
+    local r, g, b = SD.LinkColor()
+    return string.format("ff%02x%02x%02x", math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5))
+  end
+
   local function ParseLink(link)
     if type(link) ~= "string" or Secret(link) then return nil end
     local owner, name = link:match("^" .. SHARE_LINK .. "([^:]+):(.+)$")
@@ -3431,7 +3455,9 @@ local function ShareSection()
     b:SetNumeric(true)
     b:SetMaxLetters(5)
     b:SetJustifyH("CENTER")
-    b:SetScript("OnTextChanged", function(self, user) if user then onChange(self, tonumber(self:GetText())) end end)
+    -- typed, not set by the window (which only sets a box without focus): the user-input flag
+    -- isn't reliable on Forever
+    b:SetScript("OnTextChanged", function(self) if self:HasFocus() then onChange(self, tonumber(self:GetText())) end end)
     b:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
     b:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
     b:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)
@@ -3475,7 +3501,7 @@ local function ShareSection()
     f.nameBox:SetPoint("RIGHT", f, "RIGHT", -16, 0)
     f.nameBox:SetAutoFocus(false)
     f.nameBox:SetMaxLetters(60)
-    f.nameBox:SetScript("OnTextChanged", function(self, user) if user and f.edits then f.edits.name = self:GetText() end end)
+    f.nameBox:SetScript("OnTextChanged", function(self) if self:HasFocus() and f.edits then f.edits.name = self:GetText() end end)
     f.nameBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
     f.nameBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
     -- a craft list: the craft and its crafts count
@@ -3680,7 +3706,7 @@ local function ShareSection()
     local owner = event == "CHAT_MSG_WHISPER_INFORM" and UnitName("player") or author
     if type(owner) ~= "string" or owner == "" then return false end
     local out = msg:gsub("%[ShoppingDock: ([^%]|]+)%]", function(name)
-      return "|cff66ccff|H" .. SHARE_LINK .. owner .. ":" .. Enc(name) .. "|h[Shopping list: " .. name .. "]|h|r"
+      return "|c" .. LinkHex() .. "|H" .. SHARE_LINK .. owner .. ":" .. Enc(name) .. "|h[Shopping list: " .. name .. "]|h|r"
     end)
     return false, out, author, ...
   end

@@ -9,7 +9,7 @@ A WoW Forever addon (interface 16001) that docks a panel to the auction house's 
 - **Buy all at or under a price**: tick it and put the most you'll pay for one in the gold, silver and copper boxes. The dock then buys every one listed at or under that price, whatever amount the list had: a commodity in one Buy now and Confirm, separate auctions one click each. **Spend up to** under it caps what goes on that item: the cheapest first, until that much is spent
 - **New** makes a shopping list right in the dock, and **Add item** puts an item on the list you're on. It searches as you type: the items Auctionator has prices for show under the box, and Enter or a click adds one. An item ID or a shift-click works too, with an amount on the end if you want one (`Wizard Oil x20`). Right-click a row of the plan to take an item off
 - an amount box to buy more or fewer than the list says, **Skip**, **Reset list** (bottom right: start the list over to buy it again and clear the rescan prices; the list and its expected prices stay) and **Delete list** (bottom left, with a trash icon: after asking, deletes the list from the dock and from Auctionator's shopping lists)
-- **Share a list**: shift-click the list name, or a list in the dropdown, to put it in chat. Other players with the dock see a link: hover it for the list and its prices, click it to rename the list, change amounts, and add it to their own shopping lists
+- **Share a list** (links show in amber; the colour is in the settings): shift-click the list name, or a list in the dropdown, to put it in chat. Other players with the dock see a link: hover it for the list and its prices, click it to rename the list, change amounts, and add it to their own shopping lists
 - click the list name to pick any shopping list from a dropdown, grouped by the addon that made it; the dock opens on its own at the AH when the current list has things left to buy
 - **Over-price warning**: a buy that costs 1.5 times the planned price or more asks first, and the Buy button shows how far over in red. Set the multiplier in **Warn at** at the bottom of the dock (empty turns it off) or with `/sdock warn 2`
 - **Rescan item** searches the current item again; **Rescan list** searches every item still to buy and shows what each costs now on its row, with a "Now" total in the summary
@@ -98,6 +98,7 @@ Makes `listName` the dock's list and opens the dock. Does nothing while the play
 | `ShoppingDock.Show()` / `Hide()` / `Toggle()` | open or close the dock |
 | `ShoppingDock.IsEnabled()` | the *Show shopping list dock* setting (default on) |
 | `ShoppingDock.SetEnabled(on)` | change it. Hosts that embed the dock can put a check for it in their own settings. |
+| `ShoppingDock.LinkColor()` / `SetLinkColor(r, g, b)` | the shared list link colour in chat (0-1 each; `nil` puts the default back). Hosts can put a colour swatch for it in their own settings. |
 | `ShoppingDock.MINOR` | version of the running copy |
 
 ### List names

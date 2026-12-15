@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.0
+
+- Shared list links in chat are amber now (`ffcc00`): the system message yellow, a little toward orange. They were light blue.
+- **Shared list link colour** in the settings window (`/sdock config`): a swatch that opens the game's colour picker, a **Default** button, and a preview of the link. Chat lines that come in after the change use it.
+- Addons that embed the dock can offer the same with `ShoppingDock.LinkColor()` and `ShoppingDock.SetLinkColor(r, g, b)` (`nil` for the default).
+- The shared-list window's name and amount boxes take what you type whether or not the game flags it as typed (that flag isn't reliable on Forever).
+- Core `MINOR` 26.
+
 ## 0.14.0
 
 - The window a shared list opens in can be changed before you add it:
