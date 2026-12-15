@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 23
+local MINOR = 24
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -1906,6 +1906,19 @@ local function Build()
   base:SetPoint("BOTTOMRIGHT", -4, 4)
   base:SetColorTexture(0.04, 0.04, 0.05, 0.97)
   p:EnableMouse(true)
+  -- dragging: only while it floats (opened away from the AH); at the AH it stays docked
+  p:SetMovable(true)
+  p:RegisterForDrag("LeftButton")
+  p:SetScript("OnDragStart", function(self)
+    if self.floating then self:StartMoving() end
+  end)
+  p:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    if not self.floating then return end
+    local point, _, relPoint, x, y = self:GetPoint(1)
+    if point then Store().pos = { point, relPoint, math.floor(x + 0.5), math.floor(y + 0.5) } end
+    self:SetUserPlaced(false) -- the dock keeps the spot itself, in ShoppingDockDB
+  end)
   p.offset = 0
   p.nsTitle = p:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
   p.nsTitle:SetPoint("TOPLEFT", 18, -16)
@@ -2507,9 +2520,17 @@ local function Dock()
     panel:SetPoint("TOPLEFT", ahf, "TOPRIGHT", 4, 0)
     local h = tonumber(ahf:GetHeight())
     panel:SetHeight(h and h > 400 and h or 560)
+    panel.floating = false
   else
-    panel:SetPoint("CENTER")
+    -- away from the AH it floats: dragged where you like, and opens there next time
+    local pos = Store().pos
+    if type(pos) == "table" and pos[1] then
+      panel:SetPoint(pos[1], UIParent, pos[2] or pos[1], tonumber(pos[3]) or 0, tonumber(pos[4]) or 0)
+    else
+      panel:SetPoint("CENTER")
+    end
     panel:SetHeight(560)
+    panel.floating = true
   end
   local h = tonumber(panel:GetHeight()) or 560
   panel.visible = math.max(4, math.min(MAX_ROWS, math.floor((h - LIST_TOP - FOOT) / ROW_H)))

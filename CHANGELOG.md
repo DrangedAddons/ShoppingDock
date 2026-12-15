@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.1
+
+- Opened away from the auction house (`/sdock`, the minimap button), the dock can be dragged anywhere and opens in that spot next time. At the AH it stays docked to the window's right edge.
+- Core `MINOR` 24.
+
 ## 0.13.0
 
 - **Share a list in chat.** Shift-click the list name at the top of the dock, or a list in its dropdown, and `[ShoppingDock: Raid Consumables]` goes into your chat box.
