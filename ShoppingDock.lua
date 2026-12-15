@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 26
+local MINOR = 27
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -3089,7 +3089,31 @@ local function ShareSection()
 
   -- The list as text: the Auctionator search strings, each item with its amount and price each,
   -- or for a craft list the craft and its reagents.
+  -- Lists offered by ShareList: not in your lists, only answered from here.
+  -- ShoppingDockDB.offered = { [name] = { p = payload, t = time() } }, the newest OFFER_MAX for
+  -- OFFER_DAYS, so links already in chat keep working after a reload.
+  local OFFER_MAX, OFFER_DAYS = 30, 7
+  local function Offered()
+    local s = Store()
+    if type(s.offered) ~= "table" then s.offered = {} end
+    return s.offered
+  end
+  local function PruneOffered()
+    local o, keep, now = Offered(), {}, time()
+    for name, e in pairs(o) do
+      if type(e) ~= "table" or type(e.p) ~= "string" or now - (tonumber(e.t) or 0) > OFFER_DAYS * 86400 then
+        o[name] = nil
+      else
+        keep[#keep + 1] = name
+      end
+    end
+    table.sort(keep, function(a, b) return o[a].t > o[b].t end)
+    for i = OFFER_MAX + 1, #keep do o[keep[i]] = nil end
+  end
+
   local function SharePayload(name)
+    local off = Offered()[name]
+    if type(off) == "table" and type(off.p) == "string" then return off.p end
     local raw = FindRaw(name)
     local items, L = Items(name)
     if not (raw and items) then return nil end
@@ -3111,6 +3135,45 @@ local function ShareSection()
       for _, x in ipairs(items) do Row("I", x.rec.id, Want(x), Copper(Each(x)), Enc(x.name)) end
     end
     return table.concat(out, "~")
+  end
+
+  -- A list for someone else: into chat as a link, without going into your own lists or the dock.
+  -- items = { { id, name, qty, each = copper each (optional) } }. True when the link went in.
+  function SD.ShareList(name, items)
+    if type(name) ~= "string" or name == "" or type(items) ~= "table" then return false end
+    if name:find("[%]|]") then
+      Print("a list name with ] or | in it can't go in chat.")
+      return false
+    end
+    local api = Auctionator and Auctionator.API and Auctionator.API.v1
+    if not (api and api.ConvertToSearchString) then
+      Print(NO_AUCTIONATOR)
+      return false
+    end
+    local out, rows = { "V^1", "L^" .. Enc(name) }, {}
+    for _, it in ipairs(items) do
+      local qty = math.floor(tonumber(it.qty) or 0)
+      local nm = it.name or ItemName(it.id)
+      if qty > 0 and type(nm) == "string" and nm ~= "" then
+        local ok, str = pcall(api.ConvertToSearchString, CALLER,
+          { searchString = nm, isExact = true, categoryKey = "", quantity = qty })
+        if ok and type(str) == "string" then
+          out[#out + 1] = "S^" .. Enc(str)
+          local each = tonumber(it.each)
+          rows[#rows + 1] = table.concat({ "I", tostring(it.id or ""), tostring(qty),
+            each and tostring(math.floor(each + 0.5)) or "", Enc(nm) }, "^")
+        end
+      end
+    end
+    if #rows == 0 then
+      Print("nothing on the list to share.")
+      return false
+    end
+    for _, r in ipairs(rows) do out[#out + 1] = r end
+    Offered()[name] = { p = table.concat(out, "~"), t = time() }
+    PruneOffered()
+    LinkList(name)
+    return true
   end
 
   local function ParsePayload(text)

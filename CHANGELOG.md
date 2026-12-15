@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.0
+
+- `ShoppingDock.ShareList(name, items)`: an addon can put a list in chat for someone else without it going into your own lists or the dock. The link works like any shared list (hover for the list, click to add it). The dock remembers the last 30 such lists for 7 days, so the link keeps working after a reload.
+
 ## 0.15.0
 
 - Shared list links in chat are amber now (`ffcc00`): the system message yellow, a little toward orange. They were light blue.

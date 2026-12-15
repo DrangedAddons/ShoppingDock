@@ -87,6 +87,10 @@ ShoppingDock.SetCraftList("CraftRoute: Hide of the Wild", {
 - `per`: needed for one craft. `have`: how many the player has (default: bags + bank). `price`: copper each, for the expected cost. `vendor = true`: a vendor sells it, so it isn't bought at the AH (the header lists it).
 - What to buy of each is `per × count − have`, less what's been bought. The count is saved with the list. Calling it again for the same name starts the list over at the new count.
 
+### `ShoppingDock.ShareList(name, items)`
+
+Puts `[ShoppingDock: name]` in the chat box for a list that isn't yours: what someone else needs. `items` = `{ { id, name, qty, each } }` (`each`: copper each, optional). It doesn't go into your Auctionator lists or the dock; the dock answers the link from its own copy (the last 30, for 7 days). Returns true when the link went in.
+
 ### `ShoppingDock.ShowShoppingList(listName)`
 
 Makes `listName` the dock's list and opens the dock. Does nothing while the player has *Show shopping list dock* turned off.
