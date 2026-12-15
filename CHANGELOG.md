@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.0
+
+- The window a shared list opens in can be changed before you add it:
+  - **Name**: starts as the list's own name, with the sender's name on when you already have one called that. Adding under a name you already have is refused.
+  - **Amount** box on every item. 0 leaves the item out. The prices and the total follow as you type.
+  - A craft list has a **Crafts** count instead; the reagent amounts follow it.
+- The window shows 14 items at a time; scroll for the rest.
+- Core `MINOR` 25.
+
 ## 0.13.1
 
 - Opened away from the auction house (`/sdock`, the minimap button), the dock can be dragged anywhere and opens in that spot next time. At the AH it stays docked to the window's right edge.

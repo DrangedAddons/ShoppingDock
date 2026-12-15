@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 24
+local MINOR = 25
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -3123,7 +3123,7 @@ local function ShareSection()
       for _, r in ipairs(d.craft.reagents) do
         if r.id and r.per then
           d.items[#d.items + 1] = { id = r.id, qty = r.per * d.craft.count, each = r.price,
-            name = r.name or ItemName(r.id) or ("item " .. r.id), vendor = r.vendor }
+            name = r.name or ItemName(r.id) or ("item " .. r.id), vendor = r.vendor, per = r.per }
         end
       end
     end
@@ -3309,37 +3309,104 @@ local function ShareSection()
     if owner then return owner, Dec(name) end
   end
 
-  -- Add the list in the window to your own lists. A name you already have gets the sender's name on.
+  -- The name a shared list starts with in the window: its own, or with the sender's name on when
+  -- you already have a list called that.
+  local function FreeName(d, owner)
+    local name, n = d.name, 2
+    if FindRaw(name) then name = d.name .. " (" .. Short(owner) .. ")" end
+    while FindRaw(name) do
+      name = d.name .. " (" .. Short(owner) .. " " .. n .. ")"
+      n = n + 1
+    end
+    return name
+  end
+
+  -- What's typed in the window, kept for one received list: name, amounts by row, crafts count.
+  local function Edits(f, e)
+    if f.editsFor ~= e.data then
+      local d = e.data
+      f.editsFor, f.offset = d, 0
+      f.edits = { name = d and FreeName(d, e.owner) or "", qty = {}, count = d and d.craft and d.craft.count or 1 }
+    end
+    return f.edits
+  end
+
+  -- a row's amount after edits: a craft list's follow the crafts count
+  local function RowQty(f, d, i)
+    local it = d.items[i]
+    if d.craft then return (it.per or 0) * f.edits.count end
+    local q = f.edits.qty[i]
+    if q == nil then return it.qty end
+    return q
+  end
+
+  -- a search string with a new amount, through Auctionator's own converters (nil if they fail)
+  local function WithQty(str, qty)
+    local api = Auctionator and Auctionator.API and Auctionator.API.v1
+    if not (api and api.ConvertFromSearchString and api.ConvertToSearchString) then return nil end
+    local ok, term = pcall(api.ConvertFromSearchString, CALLER, str)
+    if not (ok and type(term) == "table") then return nil end
+    term.quantity = qty
+    local ok2, out = pcall(api.ConvertToSearchString, CALLER, term)
+    return ok2 and type(out) == "string" and out or nil
+  end
+
+  -- Add the list in the window to your own lists, under the name and amounts typed there.
   local function AddShared(e)
+    local f = sharedWin
     local d = e and e.data
-    if not d then return end
+    if not (f and d) then return end
     if Busy() then
       Print(WAIT)
       return
     end
-    local name, n = d.name, 2
-    if FindRaw(name) then name = d.name .. " (" .. Short(e.owner) .. ")" end
-    while FindRaw(name) do
-      name = d.name .. " (" .. Short(e.owner) .. " " .. n .. ")"
-      n = n + 1
+    local name = Trim(f.nameBox:GetText())
+    if name == "" then
+      Print("give the list a name first.")
+      return
+    end
+    if FindRaw(name) then
+      Print("you already have a list called \"" .. name .. "\"; pick another name.")
+      return
     end
     local ok
     if d.craft then
-      ok = SD.SetCraftList(name, d.craft, SHARE_SOURCE)
+      local c = {}
+      for k, v in pairs(d.craft) do c[k] = v end
+      c.count = f.edits.count
+      ok = SD.SetCraftList(name, c, SHARE_SOURCE)
     else
       local api = Auctionator and Auctionator.API and Auctionator.API.v1
       if not (api and api.CreateShoppingList) then
         Print(NO_AUCTIONATOR)
         return
       end
-      ok = pcall(api.CreateShoppingList, CALLER, name, d.strs) and FindRaw(name) ~= nil
-      if ok then
-        local plan = {}
-        for _, it in ipairs(d.items) do
-          if it.id and it.each then plan[#plan + 1] = { id = it.id, name = it.name, qty = it.qty, planned = it.each * it.qty } end
+      -- rows by name, for matching the search strings to them
+      local rowOf = {}
+      for i, it in ipairs(d.items) do rowOf[it.name:lower()] = i end
+      local strs, seen, plan = {}, {}, {}
+      for _, str in ipairs(d.strs) do
+        local nm = ParseTerm(str)
+        local i = nm and rowOf[nm:lower()]
+        local q = f.edits.qty[i or 0]
+        if not i or q == nil then
+          strs[#strs + 1] = str -- not changed: as it came
+        elseif q > 0 and not seen[i] then
+          -- changed: one search string for the item at the new amount
+          seen[i] = true
+          strs[#strs + 1] = WithQty(str, q) or str
         end
-        SD.SetListPlan(name, plan, SHARE_SOURCE)
       end
+      for i, it in ipairs(d.items) do
+        local q = RowQty(f, d, i)
+        if it.id and it.each and q > 0 then plan[#plan + 1] = { id = it.id, name = it.name, qty = q, planned = it.each * q } end
+      end
+      if #strs == 0 then
+        Print("every amount is 0: nothing to add.")
+        return
+      end
+      ok = pcall(api.CreateShoppingList, CALLER, name, strs) and FindRaw(name) ~= nil
+      if ok then SD.SetListPlan(name, plan, SHARE_SOURCE) end
     end
     if not ok then
       Print("couldn't add the list.")
@@ -3351,12 +3418,33 @@ local function ShareSection()
     if atAH and SD.IsEnabled() then ShowDock() end
     if panel and panel:IsShown() then Refresh() end
     UpdateButton()
-    if sharedWin then sharedWin:Hide() end
+    f:Hide()
+  end
+
+  local WIN_W, WIN_ROWS, WIN_ROW_H = 400, 14, 20
+
+  local FillRows
+  local function NumberBox(parent, w, onChange)
+    local b = CreateFrame("EditBox", nil, parent, "InputBoxTemplate")
+    b:SetSize(w, 18)
+    b:SetAutoFocus(false)
+    b:SetNumeric(true)
+    b:SetMaxLetters(5)
+    b:SetJustifyH("CENTER")
+    b:SetScript("OnTextChanged", function(self, user) if user then onChange(self, tonumber(self:GetText())) end end)
+    b:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    b:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    b:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)
+    b:SetScript("OnEditFocusLost", function(self)
+      self:HighlightText(0, 0)
+      FillRows() -- puts the amount it settled on back in the box
+    end)
+    return b
   end
 
   local function BuildShared()
     local f = CreateFrame("Frame", "ShoppingDockSharedList", UIParent, "BackdropTemplate")
-    f:SetSize(340, 200)
+    f:SetSize(WIN_W, 200)
     f:SetPoint("CENTER", 0, 80)
     f:SetFrameStrata("DIALOG")
     f:SetClampedToScreen(true)
@@ -3368,6 +3456,7 @@ local function ShareSection()
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", f.StartMoving)
     f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    f.offset = 0
     f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     f.title:SetPoint("TOPLEFT", 16, -14)
     f.title:SetPoint("RIGHT", -34, 0)
@@ -3376,17 +3465,89 @@ local function ShareSection()
     local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", -4, -4)
     close:SetScript("OnClick", function() f:Hide() end)
-    f.from = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    f.from:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -4)
-    f.left = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    f.left:SetPoint("TOPLEFT", f.from, "BOTTOMLEFT", 0, -12)
-    f.left:SetPoint("RIGHT", -110, 0)
-    f.left:SetJustifyH("LEFT")
-    f.left:SetSpacing(4)
-    f.right = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    f.right:SetPoint("TOPRIGHT", -16, -60)
-    f.right:SetJustifyH("RIGHT")
-    f.right:SetSpacing(4)
+    -- the list's name, to change before adding it
+    local nameLabel = f:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    nameLabel:SetPoint("TOPLEFT", 16, -46)
+    nameLabel:SetText("Name")
+    f.nameBox = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+    f.nameBox:SetHeight(20)
+    f.nameBox:SetPoint("LEFT", nameLabel, "RIGHT", 12, 0)
+    f.nameBox:SetPoint("RIGHT", f, "RIGHT", -16, 0)
+    f.nameBox:SetAutoFocus(false)
+    f.nameBox:SetMaxLetters(60)
+    f.nameBox:SetScript("OnTextChanged", function(self, user) if user and f.edits then f.edits.name = self:GetText() end end)
+    f.nameBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    f.nameBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    -- a craft list: the craft and its crafts count
+    f.craft = CreateFrame("Frame", nil, f)
+    f.craft:SetHeight(22)
+    f.craft:SetPoint("TOPLEFT", 16, -72)
+    f.craft:SetPoint("RIGHT", -16, 0)
+    f.craft.text = f.craft:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    f.craft.text:SetPoint("LEFT")
+    f.craft.text:SetPoint("RIGHT", -110, 0)
+    f.craft.text:SetJustifyH("LEFT")
+    f.craft.text:SetWordWrap(false)
+    f.countBox = NumberBox(f.craft, 40, function(_, n)
+      if n and n >= 1 then
+        f.edits.count = math.min(999, n)
+        FillRows()
+      end
+    end)
+    f.countBox:SetPoint("RIGHT", 0, 0)
+    local countLabel = f.craft:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    countLabel:SetPoint("RIGHT", f.countBox, "LEFT", -10, 0)
+    countLabel:SetText("Crafts")
+    -- column heads, rows, total
+    f.heads = CreateFrame("Frame", nil, f)
+    f.heads:SetHeight(14)
+    f.heads:SetPoint("LEFT", 16, 0)
+    f.heads:SetPoint("RIGHT", -16, 0)
+    local function Head(text, point, x)
+      local h = f.heads:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+      h:SetPoint(point, x, 0)
+      h:SetText(text)
+    end
+    Head("Item", "LEFT", 0)
+    Head("Amount", "RIGHT", -100)
+    Head("Price", "RIGHT", 0)
+    f.rows = {}
+    for i = 1, WIN_ROWS do
+      local r = CreateFrame("Frame", nil, f)
+      r:SetHeight(WIN_ROW_H)
+      r:SetPoint("TOPLEFT", f.heads, "BOTTOMLEFT", 0, -4 - (i - 1) * WIN_ROW_H)
+      r:SetPoint("RIGHT", f.heads, "RIGHT", 0, 0)
+      r.name = r:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+      r.name:SetPoint("LEFT")
+      r.name:SetPoint("RIGHT", -160, 0)
+      r.name:SetJustifyH("LEFT")
+      r.name:SetWordWrap(false)
+      r.qty = NumberBox(r, 40, function(self, n)
+        f.edits.qty[self.index] = n or 0
+        FillRows()
+      end)
+      r.qty:SetPoint("RIGHT", -104, 0)
+      r.qtyText = r:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+      r.qtyText:SetPoint("CENTER", r.qty, "CENTER")
+      r.price = r:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+      r.price:SetPoint("RIGHT")
+      r.price:SetJustifyH("RIGHT")
+      f.rows[i] = r
+    end
+    f.status = f:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    f.status:SetPoint("TOPLEFT", 16, -76)
+    f.status:SetPoint("RIGHT", -16, 0)
+    f.status:SetJustifyH("LEFT")
+    f.more = f:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+    f.total = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    f.totalMoney = f:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    f:EnableMouseWheel(true)
+    f:SetScript("OnMouseWheel", function(_, delta)
+      local d = f.edits and f.editsFor
+      if not d then return end
+      f.offset = math.max(0, math.min(#d.items - WIN_ROWS, f.offset - delta * 3))
+      FillRows()
+    end)
     f.add = Button(f, "Add to my lists", 140, 22, function() AddShared(shared[f.key]) end)
     f.add:SetPoint("BOTTOMRIGHT", -14, 12)
     local cancel = Button(f, CLOSE or "Close", 90, 22, function() f:Hide() end)
@@ -3396,45 +3557,88 @@ local function ShareSection()
     sharedWin = f
   end
 
+  -- the rows, amounts and total from the list and what's typed
+  FillRows = function()
+    local f = sharedWin
+    local d = f and f.editsFor
+    if not d then return end
+    f.offset = math.max(0, math.min(f.offset, #d.items - WIN_ROWS))
+    local total = 0
+    for i = 1, #d.items do total = total + (d.items[i].each or 0) * RowQty(f, d, i) end
+    for j, r in ipairs(f.rows) do
+      local i = f.offset + j
+      local it = d.items[i]
+      if not it then
+        r:Hide()
+      else
+        local q = RowQty(f, d, i)
+        r.name:SetText(ItemIcon(it.id) .. (q > 0 and "" or GREY) .. it.name .. (it.vendor and GREY .. " (vendor)" or "")
+          .. ((q > 0 and not it.vendor) and "" or "|r"))
+        r.price:SetText(it.each and Money(it.each * q) or GREY .. "?|r")
+        r.qty.index = i
+        if d.craft then
+          r.qty:Hide()
+          r.qtyText:SetText(q)
+        else
+          r.qty:Show()
+          r.qtyText:SetText("")
+          if not r.qty:HasFocus() then r.qty:SetText(tostring(q)) end
+        end
+        r:Show()
+      end
+    end
+    local shown = math.min(#d.items, WIN_ROWS)
+    local last = f.rows[math.max(1, shown)]
+    f.more:ClearAllPoints()
+    f.more:SetPoint("TOPLEFT", last, "BOTTOMLEFT", 0, -4)
+    f.more:SetText(#d.items > WIN_ROWS and ("Rows " .. (f.offset + 1) .. "-" .. (f.offset + shown) .. " of " .. #d.items
+      .. ": scroll for the rest") or "")
+    f.total:ClearAllPoints()
+    f.total:SetPoint("TOPLEFT", last, "BOTTOMLEFT", 0, #d.items > WIN_ROWS and -22 or -6)
+    f.total:SetText("Total")
+    f.totalMoney:ClearAllPoints()
+    f.totalMoney:SetPoint("RIGHT", f.heads, "RIGHT", 0, 0)
+    f.totalMoney:SetPoint("TOP", f.total, "TOP", 0, 0)
+    f.totalMoney:SetText(Money(total))
+  end
+
   FillShared = function(e)
     local f = sharedWin
     f.key = e.owner .. "\1" .. e.name
-    f.title:SetText(e.name)
-    f.from:SetText(GREY .. "Shopping list from " .. Short(e.owner) .. "|r")
-    local left, right = {}, {}
-    if e.state ~= "ok" then
-      left[1] = e.state == "asking" and (GREY .. "Asking " .. Short(e.owner) .. " for the list...|r")
-        or e.state == "none" and (RED .. Short(e.owner) .. " doesn't have this list any more.|r")
-        or (RED .. Short(e.owner) .. " didn't answer: offline, or without ShoppingDock.|r")
-      right[1] = ""
-    else
-      local d = e.data
-      if d.craft then
-        left[#left + 1] = ItemIcon(d.craft.id) .. GOLD .. (d.craft.name or "Craft") .. "|r"
-        right[#right + 1] = GOLD .. "Crafts x" .. d.craft.count .. "|r"
-      end
-      local total = 0
-      for i, it in ipairs(d.items) do
-        if i <= SHARE_ROWS then
-          left[#left + 1] = ItemIcon(it.id) .. it.name .. " x" .. it.qty .. (it.vendor and GREY .. " (vendor)|r" or "")
-          right[#right + 1] = it.each and Money(it.each * it.qty) or "?"
-        end
-        total = total + (it.each or 0) * it.qty
-      end
-      if #d.items > SHARE_ROWS then
-        left[#left + 1] = GREY .. "+" .. (#d.items - SHARE_ROWS) .. " more|r"
-        right[#right + 1] = ""
-      end
-      left[#left + 1] = GOLD .. "Total|r"
-      right[#right + 1] = Money(total)
+    f.title:SetText("Shopping list from " .. Short(e.owner))
+    local ready = e.state == "ok" and e.data ~= nil
+    local ed = Edits(f, e)
+    f.nameBox:SetShown(ready)
+    if ready and not f.nameBox:HasFocus() then f.nameBox:SetText(ed.name) end
+    f.status:SetShown(not ready)
+    f.heads:SetShown(ready)
+    f.more:SetShown(ready)
+    f.total:SetShown(ready)
+    f.totalMoney:SetShown(ready)
+    f.add:SetEnabled(ready)
+    for _, r in ipairs(f.rows) do r:Hide() end
+    if not ready then
+      f.craft:Hide()
+      f.status:SetText(e.state == "asking" and (GREY .. "Asking " .. Short(e.owner) .. " for \"" .. e.name .. "\"...|r")
+        or e.state == "none" and (RED .. Short(e.owner) .. " doesn't have \"" .. e.name .. "\" any more.|r")
+        or (RED .. Short(e.owner) .. " didn't answer: offline, or without ShoppingDock.|r"))
+      f:SetHeight(140)
+      f:Show()
+      return
     end
-    f.left:SetText(table.concat(left, "\n"))
-    f.right:SetText(table.concat(right, "\n"))
-    f.right:ClearAllPoints()
-    f.right:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, 0)
-    f.right:SetPoint("TOP", f.left, "TOP", 0, 0)
-    f.add:SetEnabled(e.state == "ok")
-    f:SetHeight(math.max(140, f.left:GetStringHeight() + 120))
+    local d = e.data
+    f.craft:SetShown(d.craft ~= nil)
+    f.heads:ClearAllPoints()
+    f.heads:SetPoint("LEFT", 16, 0)
+    f.heads:SetPoint("RIGHT", -16, 0)
+    f.heads:SetPoint("TOP", f, "TOP", 0, d.craft and -104 or -78)
+    if d.craft then
+      f.craft.text:SetText(ItemIcon(d.craft.id) .. GOLD .. (d.craft.name or "Craft") .. "|r")
+      if not f.countBox:HasFocus() then f.countBox:SetText(tostring(ed.count)) end
+    end
+    FillRows()
+    local shown = math.min(#d.items, WIN_ROWS)
+    f:SetHeight((d.craft and 104 or 78) + 18 + shown * WIN_ROW_H + (#d.items > WIN_ROWS and 22 or 6) + 70)
     f:Show()
   end
 
