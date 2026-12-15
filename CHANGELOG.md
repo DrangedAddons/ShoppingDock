@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.1
+
+- A shared list link's tooltip has thin rules between the heading, the items and the total, and a gap before the click hint.
+
 ## 0.16.0
 
 - `ShoppingDock.ShareList(name, items)`: an addon can put a list in chat for someone else without it going into your own lists or the dock. The link works like any shared list (hover for the list, click to add it). The dock remembers the last 30 such lists for 7 days, so the link keeps working after a reload.

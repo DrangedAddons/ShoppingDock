@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 27
+local MINOR = 28
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -3277,6 +3277,36 @@ local function ShareSection()
   local sharedWin
   local FillShared -- below, with its window
 
+  -- A thin rule across the tooltip on a blank line of its own, between one block and the next
+  -- (as TooltipExtras does). The textures are hidden again when the tooltip clears.
+  local rules = {}
+  local function HideRules()
+    for _, t in ipairs(rules) do t:Hide() end
+  end
+  local function Rule(tt)
+    tt:AddLine(" ")
+    local left = tt:GetName() and _G[tt:GetName() .. "TextLeft" .. tt:NumLines()]
+    if not left then return end
+    if #rules == 0 then
+      tt:HookScript("OnHide", HideRules)
+      if tt:HasScript("OnTooltipCleared") then tt:HookScript("OnTooltipCleared", HideRules) end
+    end
+    local t
+    for _, r in ipairs(rules) do
+      if not r:IsShown() then t = r break end
+    end
+    if not t then
+      t = tt:CreateTexture(nil, "OVERLAY")
+      t:SetColorTexture(1, 1, 1, 0.2)
+      t:SetHeight(1)
+      rules[#rules + 1] = t
+    end
+    t:ClearAllPoints()
+    t:SetPoint("LEFT", left, "LEFT", 0, 0)
+    t:SetPoint("RIGHT", tt, "RIGHT", -10, 0)
+    t:Show()
+  end
+
   local function ShowTip(e, frame)
     GameTooltip:SetOwner(frame, "ANCHOR_CURSOR")
     GameTooltip:ClearLines()
@@ -3290,6 +3320,7 @@ local function ShareSection()
       GameTooltip:AddLine(Short(e.owner) .. " doesn't have this list any more.", 1, 0.4, 0.4, true)
     else
       local d = e.data
+      Rule(GameTooltip)
       if d.craft then
         GameTooltip:AddDoubleLine(ItemIcon(d.craft.id) .. (d.craft.name or "Craft"), "Crafts x" .. d.craft.count,
           1, 1, 1, 1, 0.82, 0)
@@ -3304,7 +3335,9 @@ local function ShareSection()
       end
       if #d.items > SHARE_ROWS then GameTooltip:AddLine("+" .. (#d.items - SHARE_ROWS) .. " more", 0.6, 0.6, 0.6) end
       if #d.items == 0 then GameTooltip:AddLine("The list is empty.", 0.6, 0.6, 0.6) end
+      Rule(GameTooltip)
       GameTooltip:AddDoubleLine("Total", Money(total), 1, 0.82, 0, 1, 1, 1)
+      GameTooltip:AddLine(" ")
       GameTooltip:AddLine("Click to open it and add it to your lists.", 0.6, 0.6, 0.6)
     end
     GameTooltip:Show()
