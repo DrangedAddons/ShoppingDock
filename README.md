@@ -12,7 +12,7 @@ A WoW Forever addon (interface 16001) that docks a panel to the auction house's 
 - **Share a list** (links show in amber; the colour is in the settings): shift-click the list name, or a list in the dropdown, to put it in chat. Other players with the dock see a link: hover it for the list and its prices, click it to rename the list, change amounts, and add it to their own shopping lists
 - click the list name to pick any shopping list from a dropdown, grouped by the addon that made it; the dock opens on its own at the AH when the current list has things left to buy
 - **Over-price warning**: a buy that costs 1.5 times the planned price or more asks first, and the Buy button shows how far over in red. Set the multiplier in **Warn at** at the bottom of the dock (empty turns it off) or with `/sdock warn 2`
-- **Rescan item** searches the current item again; **Rescan list** searches every item still to buy and shows what each costs now on its row, with a "Now" total in the summary
+- **Rescan item** searches the current item again; **Rescan list** searches every item still to buy, shows what each costs now on its row with a "Now" total in the summary, and makes those prices what the list expects from then on
 
 The lists are Auctionator's own saved shopping lists, so they show in its Shopping tab too. The dock changes one only when you ask it to: **New**, **Add item**, the right-click that takes an item off, and **Delete list**. It needs Auctionator.
 

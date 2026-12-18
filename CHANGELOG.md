@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.2
+
+- **Rescan list** now makes the scanned prices the list's expected prices, so they don't go days or weeks stale. Reset list kept the price from when the dock first saw the list, and rescans only showed today's price beside it.
+- The summary's first line reads "Expected" once a list has been rescanned. Items the AH has none of keep their old price.
+- A list's maker sending a new plan (CraftRoute, CrateCost) still sets the prices for the items in it.
+- Core `MINOR` 29.
+
 ## 0.16.1
 
 - A shared list link's tooltip has thin rules between the heading, the items and the total, and a gap before the click hint.

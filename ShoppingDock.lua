@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 28
+local MINOR = 29
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -295,8 +295,10 @@ end
 local function Want(x) return x.rec.want or x.qty or 1 end
 local function IsDone(x) return x.rec.skipped or x.rec.bought >= Want(x) end
 
--- What the list expected one of this item to cost: the maker's plan, else the price when listed.
+-- What the list expects one of this item to cost: the price from the last Rescan list, else the
+-- maker's plan, else the price when the dock first saw the list.
 local function Each(x)
+  if x.rec.expect then return x.rec.expect end
   local p = x.plan
   if p and p.planned and (p.qty or 0) > 0 then return p.planned / p.qty end
   return x.rec.base
@@ -1081,11 +1083,21 @@ local function ScanBrowse()
   return true
 end
 
+-- Rescan list: what an item costs now becomes what the list expects it to cost, so the expected
+-- prices don't go days or weeks stale. Items with none on the AH keep the old price.
+local function Rebase(x)
+  local now, n = x.rec.now, x.rec.nowN
+  if now and n and n > 0 then x.rec.expect = now / n end
+end
+
 local function ScanCommodity(id)
   local S = state.scan
   if not (S and S.mode == "search" and S.id == id) then return false end
   local x = FindItem(S.key)
-  if x then NoteNow(x, CommodityNow(x, id)) end
+  if x then
+    NoteNow(x, CommodityNow(x, id))
+    Rebase(x)
+  end
   ScanNext()
   return true
 end
@@ -1094,7 +1106,10 @@ local function ScanItem(itemKey)
   local S = state.scan
   if not (S and S.mode == "search" and type(itemKey) == "table" and S.id == itemKey.itemID) then return false end
   local x = FindItem(S.key)
-  if x then NoteNow(x, ItemNow(x, itemKey)) end
+  if x then
+    NoteNow(x, ItemNow(x, itemKey))
+    Rebase(x)
+  end
   ScanNext()
   return true
 end
@@ -1208,9 +1223,11 @@ Refresh = function()
   panel.addRow:SetShown(not craft)
   -- summary: expected, spent (against what the bought part was expected to cost), left
   local expected, spent, expectedDone, doneN, left, anyPlan, unknown = 0, 0, 0, 0, 0, false, 0
+  local rescanned = false
   for _, it in ipairs(items) do
     local want = Want(it)
     if it.plan then anyPlan = true end
+    if it.rec.expect then rescanned = true end
     local each = Each(it)
     if each then expected = expected + each * want else unknown = unknown + 1 end
     spent = spent + it.rec.spent
@@ -1240,7 +1257,7 @@ Refresh = function()
       .. (unscanned > 0 and (GREY .. "  (" .. unscanned .. " not scanned)|r") or "")
   end
   panel.progress:SetText(GOLD .. doneN .. " / " .. #items .. "|r")
-  panel.summary:SetText((anyPlan and "Planned " or "Listed at ") .. Money(expected)
+  panel.summary:SetText((rescanned and "Expected " or anyPlan and "Planned " or "Listed at ") .. Money(expected)
     .. (unknown > 0 and (GREY .. "  (" .. unknown .. " unpriced)|r") or "")
     .. "\nSpent " .. Money(spent) .. "  " .. (spent > 0 and Diff(spent, expectedDone) or "")
     .. "\nLeft " .. Money(left) .. nowLine)
@@ -2073,8 +2090,8 @@ local function Build()
   end)
   p.rescanList:SetPoint("TOPRIGHT", p.below, "TOPRIGHT", -16, -72)
   Tip(p.rescanList, "Rescan list", "Search the AH for every item still to buy, one after another, and show what "
-    .. "each costs now on its row. Red is over what the list expected, green under. A number in brackets "
-    .. "is all the AH has.")
+    .. "each costs now on its row. That price becomes what the list expects from then on. A number in "
+    .. "brackets is all the AH has.")
   p.summary:SetPoint("RIGHT", -18, 0)
   p.summary:SetJustifyH("LEFT")
   p.summary:SetSpacing(3)
@@ -2934,7 +2951,10 @@ function SD.SetListPlan(listName, plan, source)
     IndexName(name, id)
     if name then
       local rec = L.items[name:lower()]
-      if rec then rec.id = id end
+      if rec then
+        rec.id = id
+        rec.expect = nil -- the maker's new price wins over an older rescan
+      end
     end
   end
   if plan[1] then
