@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 29
+local MINOR = 30
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -2812,9 +2812,9 @@ end
 
 -- text: a shift-clicked link, an item ID or a name, with an optional amount on the end ("x20").
 -- pick: the type-ahead row chosen for it ({ id, name }); the text then only gives the amount.
-AddItem = function(text, pick)
-  local list = ActiveName()
-  if not (Active() and list) then return false end
+AddItem = function(text, pick, toList)
+  local list = toList or ActiveName()
+  if not (Active() and list and FindRaw(list)) then return false end
   local L = Track(list)
   if L.craft then return false end
   text = Trim(text)
@@ -2845,10 +2845,20 @@ AddItem = function(text, pick)
     itemName = id and ItemName(id) or text
   end
   local key = itemName:lower()
-  if FindItem(key) then
-    Print(itemName .. " is already on this list.")
-    FocusItem(key)
-    return true
+  if list == ActiveName() then
+    if FindItem(key) then
+      Print(itemName .. " is already on this list.")
+      FocusItem(key)
+      return true
+    end
+  else
+    for _, str in ipairs(FindRaw(list).items) do
+      local n = type(str) == "string" and ParseTerm(str)
+      if n and n:lower() == key then
+        Print(itemName .. " is already on " .. list .. ".")
+        return true
+      end
+    end
   end
   local api = Auctionator and Auctionator.API and Auctionator.API.v1
   local lm = Auctionator and Auctionator.Shopping and Auctionator.Shopping.ListManager
@@ -2871,7 +2881,9 @@ AddItem = function(text, pick)
     Log("add item", err)
     return false
   end
-  if not L.items[key] then Follow(list, false) end
+  -- Auctionator's list event brings it back through Follow, which also makes it the dock's list
+  if not L.items[key] or ActiveName() ~= list then Follow(list, false) end
+  if toList then Print(itemName .. " added to " .. list .. ".") end
   UpdateButton()
   return true
 end
@@ -3898,12 +3910,61 @@ local function ShareSection()
 end
 ShareSection()
 
+
+------------------------------------------------------------------------------------------------
+-- Right-click on an auction house result row: the game's own menu (Favorite) gets "Add to
+-- shopping list", with a flyout of the dock's lists; clicking one adds the item to it. Craft lists
+-- aren't offered: their items come from the recipe.
+
+local menuHooked = false
+local function HookAHMenu()
+  if menuHooked or not (Menu and Menu.ModifyMenu) then return end
+  menuHooked = true
+  Menu.ModifyMenu("MENU_AUCTION_HOUSE_FAVORITE", function(owner, root)
+    if not (Active() and SD.IsEnabled()) then return end
+    local ok, err = pcall(function()
+      local row = owner and owner.GetRowData and owner:GetRowData()
+      local itemKey = row and row.itemKey
+      local id = itemKey and itemKey.itemID
+      if not id or (itemKey.battlePetSpeciesID or 0) ~= 0 then return end
+      local info = AH.GetItemKeyInfo and AH.GetItemKeyInfo(itemKey)
+      local name = info and info.itemName or ItemName(id)
+      if not name then return end
+      root:CreateDivider()
+      local sub = root:CreateButton("Add to shopping list")
+      local any, header = false, nil
+      for _, e in ipairs(MenuEntries()) do
+        if e.header then
+          header = e.header -- shown once a list under it is
+        elseif not Track(e.name).craft then
+          if header then
+            sub:CreateTitle(header)
+            header = nil
+          end
+          any = true
+          local list = e.name
+          sub:CreateButton(list, function()
+            local okA, errA = pcall(AddItem, name, { id = id, name = name }, list)
+            if not okA then Log("add to list", errA) end
+          end)
+        end
+      end
+      if not any then
+        local none = sub:CreateButton("No shopping lists yet: press New in the dock")
+        none:SetEnabled(false)
+      end
+    end)
+    if not ok then Log("AH menu", err) end
+  end)
+end
+
 local HookAH -- below, with the AH events
 
 local function Init()
   if not Active() then return end
   WatchLists()
   HookAH()
+  HookAHMenu()
   SetupShare()
   -- progress for lists Auctionator no longer has goes
   local s = Store()

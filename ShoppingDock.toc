@@ -2,7 +2,7 @@
 ## Title: ShoppingDock
 ## Notes: Works through any Auctionator shopping list beside the auction house, one item at a time, with the live price against what the list expected.
 ## Author: Dranged
-## Version: 0.16.2
+## Version: 0.17.0
 ## X-DrangedAddons-Games: _forever_
 ## X-DrangedHub-Frame: ShoppingDockSettings
 ## X-DrangedHub-Open: /shoppingdock config

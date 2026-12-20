@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.0
+
+- **Right-click an item in the auction house's results** for **Add to shopping list**. It flies out a menu of your shopping lists, grouped like the dock's list picker; click one and the item goes on it. The dock moves to that list with the new item picked.
+- It's added to the game's own right-click menu (the one with Favorite), so it works in the AH's Browse results. Craft lists aren't offered: their items come from the recipe.
+- An item already on the list you pick isn't added twice; chat says so.
+- Core `MINOR` 30.
+
 ## 0.16.2
 
 - **Rescan list** now makes the scanned prices the list's expected prices, so they don't go days or weeks stale. Reset list kept the price from when the dock first saw the list, and rescans only showed today's price beside it.
