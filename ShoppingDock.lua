@@ -26,7 +26,7 @@
 -- and one Confirm for the lot, separate auctions are one click each. A spend target caps it: the
 -- cheapest of them, until that much has been spent on the item.
 
-local MINOR = 30
+local MINOR = 31
 
 local _, NS = ...
 NS = type(NS) == "table" and NS or {}
@@ -84,6 +84,15 @@ local function Tip(frame, title, text)
     GameTooltip:Show()
   end)
   frame:SetScript("OnLeave", function() GameTooltip:Hide() end)
+end
+
+-- The game's own tooltip for an item, with room for the dock's lines after it. Without an ID
+-- (an item not looked up yet) it's just the name. The caller shows it.
+local function ItemTip(frame, id, name)
+  GameTooltip:SetOwner(frame, "ANCHOR_LEFT")
+  if not (id and GameTooltip.SetItemByID and pcall(GameTooltip.SetItemByID, GameTooltip, id)) then
+    GameTooltip:SetText(name or "")
+  end
 end
 
 local function Button(parent, text, w, h, onClick)
@@ -1207,7 +1216,7 @@ Refresh = function()
     panel.progress:SetText("")
     panel.summary:SetText(GREY .. "Press New to make a list here, then add items to it. Lists made in "
       .. "Auctionator's Shopping tab or by an addon (CraftRoute, CrateCost...) open here by themselves.|r")
-    panel.item:SetText("") panel.itemInfo:SetText("") panel.icon:Hide()
+    panel.item:SetText("") panel.itemInfo:SetText("") panel.icon:Hide() panel.itemHover:Hide()
     panel.buy:Disable() panel.buy:SetText("Buy") panel.buyPrice:SetText("") panel.skip:Disable() panel.amount:Hide()
     panel.limitRow:Hide()
     panel.addRow:Hide()
@@ -1267,6 +1276,15 @@ Refresh = function()
     local icon = x.rec.id and C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(x.rec.id)
     panel.icon:SetTexture(icon or "Interface\\Icons\\INV_Misc_QuestionMark")
     panel.icon:Show()
+    local hov = panel.itemHover
+    local changed = hov.id ~= x.rec.id or hov.name ~= x.name
+    hov.id, hov.name = x.rec.id, x.name
+    hov:Show()
+    -- the dock moved on to another item with the mouse still there
+    if changed and GameTooltip:IsOwned(hov) then
+      ItemTip(hov, hov.id, hov.name)
+      GameTooltip:Show()
+    end
     local need = Want(x) - x.rec.bought
     panel.item:SetText(x.name .. ((x.qty or x.rec.want) and "" or (GREY .. "  (no amount on the list)|r")))
     panel.amount:Show()
@@ -1330,6 +1348,7 @@ Refresh = function()
     end
   else
     panel.icon:Hide()
+    panel.itemHover:Hide()
     panel.amount:Hide()
     panel.limitRow:Hide()
     if #items == 0 then
@@ -1404,7 +1423,7 @@ Refresh = function()
       local done = rec.bought >= Want(it)
       r.check:SetShown(done)
       local label = it.name .. " x" .. Want(it)
-      r.key, r.label, r.done = it.key, label, done
+      r.key, r.id, r.label, r.done = it.key, it.rec.id, label, done
       r.more = done and Limit(it) ~= nil
       r.removable = not craft
       -- a craft list's columns: have/need for the crafts count, price each
@@ -2119,6 +2138,20 @@ local function Build()
   p.itemInfo:SetPoint("RIGHT", -18, 0)
   p.itemInfo:SetJustifyH("LEFT")
   p.itemInfo:SetSpacing(2)
+  -- the item's tooltip, over its icon, name and first lines. Clicks go through to the dock, so it
+  -- can still be dragged from here.
+  p.itemHover = CreateFrame("Frame", nil, p)
+  p.itemHover:SetPoint("TOPLEFT", p.icon, "TOPLEFT", 0, 0)
+  p.itemHover:SetPoint("RIGHT", p.rescanItem, "LEFT", -6, 0)
+  p.itemHover:SetHeight(44)
+  p.itemHover:EnableMouse(true)
+  if p.itemHover.SetMouseClickEnabled then p.itemHover:SetMouseClickEnabled(false) end
+  p.itemHover:SetScript("OnEnter", function(self)
+    if not self.name then return end
+    ItemTip(self, self.id, self.name)
+    GameTooltip:Show()
+  end)
+  p.itemHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
   -- Buy, amount, Skip
   p.buy = Button(p, "Buy", W - 152, 24, BuyClick)
   p.buy:SetPoint("TOPLEFT", p.below, "TOPLEFT", 16, -218)
@@ -2395,8 +2428,8 @@ local function Build()
     end)
     r:SetScript("OnEnter", function(self)
       if not self.key then return end
-      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-      GameTooltip:SetText(self.label or "")
+      ItemTip(self, self.id, self.label)
+      if self.id then GameTooltip:AddLine(" ") end
       if self.detail then GameTooltip:AddLine(self.detail, 0.8, 0.8, 0.8, true) end
       GameTooltip:AddLine(self.more and "Bought. Click to look for more at or under your price."
         or self.done and "Bought." or "Click to buy this one next.", 1, 1, 1, true)

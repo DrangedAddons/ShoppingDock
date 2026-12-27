@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.1
+
+- Hovering the current item (its icon, name and price lines) shows the item's tooltip.
+- Hovering a row of the plan shows the item's tooltip too, with the click hints under it. It used to show only the name.
+- An item the dock hasn't looked up on the auction house yet shows just its name.
+- Core `MINOR` 31.
+
 ## 0.17.0
 
 - **Right-click an item in the auction house's results** for **Add to shopping list**. It flies out a menu of your shopping lists, grouped like the dock's list picker; click one and the item goes on it. The dock moves to that list with the new item picked.
